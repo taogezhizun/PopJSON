@@ -12,6 +12,10 @@ struct BenchStats {
     let throughputMBps: Double
 }
 
+func verifyEqual<T: Equatable>(_ lhs: T, _ rhs: T, _ message: String = "Benchmark equality mismatch") {
+    precondition(lhs == rhs, message)
+}
+
 func format(_ value: Double, digits: Int = 2) -> String {
     String(format: "%.\(digits)f", value)
 }
@@ -533,6 +537,7 @@ func main() throws {
     print("PopJSON vs mattt/swift-yyjson (0.6.1) vs Foundation Benchmark")
     print("Build: Release | Platform: arm64 macOS | Baseline: Foundation = 1.00x")
 
+    try runNeutralCodableBenchmarks()
     try runPublicFixtureBenchmarks()
 
     let foundationDecoder = JSONDecoder()
@@ -546,6 +551,15 @@ func main() throws {
     // -------------------------------------------------------------------------
     do {
         let payload = makeJSONValuePayload(itemCount: 3_500)
+        // Strict pre-loop equality checks across all decoders
+        let refArr = try foundationDecoder.decode([JSONValue].self, from: payload)
+        verifyEqual(try JSONValue.decodeArray(from: payload), refArr)
+        verifyEqual(try popDecoder.decode([JSONValue].self, from: payload), refArr)
+        verifyEqual(try yyDecoderFast.decode([JSONValue].self, from: payload), refArr)
+        let yyDocCheck = try YYJSONDocument(data: payload)
+        let yyMatCheck = yyDocCheck.rootArray.map { $0.map(materializeJSONValue(from:)) } ?? []
+        verifyEqual(yyMatCheck, refArr)
+
         var rows: [BenchStats] = []
 
         let (s1, _) = try measure("PopJSON.JSONValue.decodeArray", bytes: payload.count) {
@@ -632,6 +646,33 @@ func main() throws {
     // -------------------------------------------------------------------------
     do {
         let payload = makeSyntheticJSONLTranscript(turnCount: 500)
+        // Strict pre-loop equality checks across all JSONL decoders
+        let refLines: [JSONValue] = {
+            var out: [JSONValue] = []
+            DirectJSONLines.forEachLine(in: payload) { slice in
+                let lineData = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: slice.baseAddress!), count: slice.count, deallocator: .none)
+                if let val = try? foundationDecoder.decode(JSONValue.self, from: lineData) {
+                    out.append(val)
+                }
+            }
+            return out
+        }()
+        precondition(JSONValue.decodeLines(from: payload) == refLines)
+        do {
+            var popLines: [JSONValue] = []
+            var yyDocLines: [JSONValue] = []
+            var yyDecLines: [JSONValue] = []
+            DirectJSONLines.forEachLine(in: payload) { slice in
+                let lineData = Data(bytesNoCopy: UnsafeMutableRawPointer(mutating: slice.baseAddress!), count: slice.count, deallocator: .none)
+                if let val = try? popDecoder.decode(JSONValue.self, from: lineData) { popLines.append(val) }
+                if let doc = try? YYJSONDocument(data: lineData), let root = doc.root { yyDocLines.append(materializeJSONValue(from: root)) }
+                if let val = try? yyDecoderFast.decode(JSONValue.self, from: lineData) { yyDecLines.append(val) }
+            }
+            precondition(popLines == refLines)
+            precondition(yyDocLines == refLines)
+            precondition(yyDecLines == refLines)
+        }
+
         var rows: [BenchStats] = []
 
         let (s1, _) = measure("PopJSON.JSONValue.decodeLines", bytes: payload.count) {
@@ -790,10 +831,11 @@ func main() throws {
         let yyEncoder = YYJSONEncoder()
         let valueEncoder = JSONValueEncoder()
 
-        // Verify round-trip of PopJSONEncoder
+        // Verify round-trip of PopJSONEncoder and YYJSONEncoder
         let popEncodedSample = try popEncoder.encode(refMessages)
-        let decodedBack = try foundationDecoder.decode([BenchMessage].self, from: popEncodedSample)
-        precondition(decodedBack == refMessages, "PopJSONEncoder mismatch!")
+        verifyEqual(try foundationDecoder.decode([BenchMessage].self, from: popEncodedSample), refMessages, "PopJSONEncoder mismatch!")
+        let yyEncodedSample = try yyEncoder.encode(refMessages)
+        verifyEqual(try foundationDecoder.decode([BenchMessage].self, from: yyEncodedSample), refMessages, "YYJSONEncoder mismatch!")
 
         let (e0, _) = try measure("PopJSONEncoder -> Data", bytes: payload.count) {
             let data = try popEncoder.encode(refMessages)
@@ -834,6 +876,11 @@ func main() throws {
     do {
         let pairCount = 50_000
         let payload = makeFloatHeavyPayload(pairCount: pairCount)
+        let refCoords = try foundationDecoder.decode([[Double]].self, from: payload)
+        verifyEqual(try popDecoder.decode([[Double]].self, from: payload), refCoords)
+        verifyEqual(try yyDecoderFast.decode([[Double]].self, from: payload), refCoords)
+        verifyEqual(try yyDecoderLossless.decode([[Double]].self, from: payload), refCoords)
+
         var rows: [BenchStats] = []
 
         let (s1, _) = try measure("PopJSON.DirectJSONParser -> [(Double,Double)]", bytes: payload.count) {
@@ -935,10 +982,12 @@ func main() throws {
         // ---------------------------------------------------------------------
         // Suite 6: Encoding Float-Heavy Coordinates (50,000 [lon, lat] pairs)
         // ---------------------------------------------------------------------
-        let coordsMatrix = try popDecoder.decode([[Double]].self, from: payload)
+        let coordsMatrix = refCoords
         let popEncoder = PopJSONEncoder()
         let yyEncoder = YYJSONEncoder()
         let foundationEncoder = JSONEncoder()
+        verifyEqual(try foundationDecoder.decode([[Double]].self, from: try popEncoder.encode(coordsMatrix)), coordsMatrix)
+        verifyEqual(try foundationDecoder.decode([[Double]].self, from: try yyEncoder.encode(coordsMatrix)), coordsMatrix)
         var fEncRows: [BenchStats] = []
 
         let (fe1, _) = try measure("PopJSONEncoder -> Data", bytes: payload.count) {

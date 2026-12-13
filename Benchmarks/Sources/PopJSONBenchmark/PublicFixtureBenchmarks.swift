@@ -164,11 +164,6 @@ private func extractTwitterSparseDirect(from data: Data) throws -> Int {
                     try p.forEachArrayElement(depth: 1) { sp in
                         try sp.forEachObjectMember(depth: 2) { fp, fkey in
                             switch fkey.utf8Count {
-                            case 2:
-                                if fp.key(fkey, equals: "id") {
-                                    checksum &+= Int(truncatingIfNeeded: try fp.readInt64())
-                                    return
-                                }
                             case 4:
                                 if fp.key(fkey, equals: "text") {
                                     checksum &+= (try fp.readString()).utf8.count
@@ -182,6 +177,11 @@ private func extractTwitterSparseDirect(from data: Data) throws -> Int {
                                             try up.skipValue(depth: 4)
                                         }
                                     }
+                                    return
+                                }
+                            case 6:
+                                if fp.key(fkey, equals: "id_str") {
+                                    checksum &+= (try fp.readString()).utf8.count
                                     return
                                 }
                             case 13:
@@ -309,6 +309,12 @@ func runPublicFixtureBenchmarks() throws {
     // Public Fixture 1: twitter.json (~617 KiB)
     // -------------------------------------------------------------------------
     if let data = loadFixture("twitter.json") {
+        // Strict pre-loop Parse / Materialize equality check
+        let refTwitterTree = try foundationDecoder.decode(JSONValue.self, from: data)
+        verifyEqual(try JSONValue.decode(from: data), refTwitterTree)
+        let yyTwitterDoc = try YYJSONDocument(data: data)
+        verifyEqual(yyTwitterDoc.root.map(materializeJSONValue(from:)) ?? .null, refTwitterTree)
+
         // 1A: Parse / Materialize
         var parseRows: [BenchStats] = []
         let (p1, _) = try measure("YYJSONDocument (C DOM parse only)", bytes: data.count, warmup: 3, iterations: 15) {
@@ -373,12 +379,13 @@ func runPublicFixtureBenchmarks() throws {
             var c = 0
             if let statuses = doc.root?["statuses"]?.array {
                 for s in statuses {
-                    c &+= Int(s["id"]?.number ?? 0)
+                    c &+= s["id_str"]?.string?.utf8.count ?? 0
                     c &+= s["text"]?.string?.utf8.count ?? 0
                     c &+= s["user"]?["screen_name"]?.string?.utf8.count ?? 0
                     c &+= Int(s["retweet_count"]?.number ?? 0)
                 }
             }
+            precondition(c == refChecksum)
             return c
         }
         sparseRows.append(sp2)
@@ -388,7 +395,7 @@ func runPublicFixtureBenchmarks() throws {
             var c = 0
             if let statuses = obj?["statuses"] as? [[String: Any]] {
                 for s in statuses {
-                    c &+= (s["id"] as? Int) ?? 0
+                    c &+= (s["id_str"] as? String)?.utf8.count ?? 0
                     c &+= (s["text"] as? String)?.utf8.count ?? 0
                     c &+= ((s["user"] as? [String: Any])?["screen_name"] as? String)?.utf8.count ?? 0
                     c &+= (s["retweet_count"] as? Int) ?? 0
@@ -439,7 +446,11 @@ func runPublicFixtureBenchmarks() throws {
             baselineName: "Foundation.JSONDecoder (Codable)"
         )
 
-        let encodedBytes = (try popEncoder.encode(refFeed)).count
+        let popFeedEncoded = try popEncoder.encode(refFeed)
+        let yyFeedEncoded = try yyEncoder.encode(refFeed)
+        verifyEqual(try foundationDecoder.decode(TwitterFeed.self, from: popFeedEncoded), refFeed)
+        verifyEqual(try foundationDecoder.decode(TwitterFeed.self, from: yyFeedEncoded), refFeed)
+        let encodedBytes = popFeedEncoded.count
         var encRows: [BenchStats] = []
         let (e1, _) = try measure("PopJSONEncoder -> Data", bytes: encodedBytes, warmup: 3, iterations: 15) {
             try popEncoder.encode(refFeed).count
@@ -468,6 +479,10 @@ func runPublicFixtureBenchmarks() throws {
     // Public Fixture 2: citm_catalog.json (~1.65 MiB)
     // -------------------------------------------------------------------------
     if let data = loadFixture("citm_catalog.json") {
+        let popCitmTree = try JSONValue.decode(from: data)
+        let yyCitmDoc = try YYJSONDocument(data: data)
+        precondition((yyCitmDoc.root.map(materializeJSONValue(from:)) ?? .null) == popCitmTree)
+
         var parseRows: [BenchStats] = []
         let (p1, _) = try measure("YYJSONDocument (C DOM parse only)", bytes: data.count, warmup: 2, iterations: 11) {
             let doc = try YYJSONDocument(data: data)
@@ -597,7 +612,11 @@ func runPublicFixtureBenchmarks() throws {
             baselineName: "Foundation.JSONDecoder (Codable)"
         )
 
-        let encodedBytes = (try popEncoder.encode(refCatalog)).count
+        let popCitmEncoded = try popEncoder.encode(refCatalog)
+        let yyCitmEncoded = try yyEncoder.encode(refCatalog)
+        verifyEqual(try foundationDecoder.decode(CitmCatalog.self, from: popCitmEncoded), refCatalog)
+        verifyEqual(try foundationDecoder.decode(CitmCatalog.self, from: yyCitmEncoded), refCatalog)
+        let encodedBytes = popCitmEncoded.count
         var encRows: [BenchStats] = []
         let (e1, _) = try measure("PopJSONEncoder -> Data", bytes: encodedBytes, warmup: 2, iterations: 11) {
             try popEncoder.encode(refCatalog).count
@@ -626,6 +645,10 @@ func runPublicFixtureBenchmarks() throws {
     // Public Fixture 3: canada.json (~2.15 MiB, GeoJSON float-heavy)
     // -------------------------------------------------------------------------
     if let data = loadFixture("canada.json") {
+        let popCanadaTree = try JSONValue.decode(from: data)
+        let yyCanadaDoc = try YYJSONDocument(data: data)
+        precondition((yyCanadaDoc.root.map(materializeJSONValue(from:)) ?? .null) == popCanadaTree)
+
         var parseRows: [BenchStats] = []
         let (p1, _) = try measure("YYJSONDocument (C DOM parse only)", bytes: data.count, warmup: 2, iterations: 11) {
             let doc = try YYJSONDocument(data: data)
@@ -705,7 +728,11 @@ func runPublicFixtureBenchmarks() throws {
             baselineName: "Foundation.JSONDecoder (Codable)"
         )
 
-        let encodedBytes = (try popEncoder.encode(refCanada)).count
+        let popCanadaEncoded = try popEncoder.encode(refCanada)
+        let yyCanadaEncoded = try yyEncoder.encode(refCanada)
+        verifyEqual(try foundationDecoder.decode(CanadaGeoJSON.self, from: popCanadaEncoded), refCanada)
+        verifyEqual(try foundationDecoder.decode(CanadaGeoJSON.self, from: yyCanadaEncoded), refCanada)
+        let encodedBytes = popCanadaEncoded.count
         var encRows: [BenchStats] = []
         let (e1, _) = try measure("PopJSONEncoder -> Data", bytes: encodedBytes, warmup: 2, iterations: 9) {
             try popEncoder.encode(refCanada).count
@@ -734,6 +761,10 @@ func runPublicFixtureBenchmarks() throws {
     // Public Fixture 4: tokenizer.json (~10.9 MiB, HuggingFace Qwen3 BPE)
     // -------------------------------------------------------------------------
     if let data = loadFixture("tokenizer.json") {
+        let popTokTree = try JSONValue.decode(from: data)
+        let yyTokDoc = try YYJSONDocument(data: data)
+        precondition((yyTokDoc.root.map(materializeJSONValue(from:)) ?? .null) == popTokTree)
+
         var parseRows: [BenchStats] = []
         let (p1, _) = try measure("YYJSONDocument (C DOM parse only)", bytes: data.count, warmup: 1, iterations: 5) {
             let doc = try YYJSONDocument(data: data)
