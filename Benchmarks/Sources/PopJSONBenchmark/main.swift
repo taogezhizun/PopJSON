@@ -68,9 +68,9 @@ func printTable(title: String, bytes: Int, rows: [BenchStats], baselineName: Str
         + "Min(ms)".leftPad(10)
         + "P90(ms)".leftPad(10)
         + "MB/s".leftPad(10)
-        + "vs Base".leftPad(10)
+        + "vs Found.".leftPad(11)
     )
-    print(String(repeating: "-", count: 96))
+    print(String(repeating: "-", count: 97))
     for r in rows {
         let ratio = r.medianMs > 0 ? baselineMs / r.medianMs : 0
         print(
@@ -79,7 +79,7 @@ func printTable(title: String, bytes: Int, rows: [BenchStats], baselineName: Str
             + format(r.minMs).leftPad(10)
             + format(r.p90Ms).leftPad(10)
             + format(r.throughputMBps, digits: 1).leftPad(10)
-            + (format(ratio) + "x").leftPad(10)
+            + (format(ratio) + "x").leftPad(11)
         )
     }
 }
@@ -531,7 +531,9 @@ func makeFloatHeavyPayload(pairCount: Int) -> Data {
 
 func main() throws {
     print("PopJSON vs mattt/swift-yyjson (0.6.1) vs Foundation Benchmark")
-    print("Build: Release | Platform: arm64 macOS")
+    print("Build: Release | Platform: arm64 macOS | Baseline: Foundation = 1.00x")
+
+    try runPublicFixtureBenchmarks()
 
     let foundationDecoder = JSONDecoder()
     let popDecoder = PopJSONDecoder()
@@ -621,7 +623,7 @@ func main() throws {
             title: "Suite 1: Complex JSON Array (3,500 rows) -> Generic Tree",
             bytes: payload.count,
             rows: rows,
-            baselineName: "PopJSON.JSONValue.decodeArray"
+            baselineName: "Foundation.JSONDecoder -> [JSONValue]"
         )
     }
 
@@ -708,7 +710,7 @@ func main() throws {
             title: "Suite 2: JSONL Transcript (2,501 lines) -> [JSONValue]",
             bytes: payload.count,
             rows: rows,
-            baselineName: "PopJSON.JSONValue.decodeLines"
+            baselineName: "Foundation.JSONDecoder per-line"
         )
     }
 
@@ -776,7 +778,7 @@ func main() throws {
             title: "Suite 3: Strongly-Typed Transcript (1,500 BenchMessages)",
             bytes: payload.count,
             rows: rows,
-            baselineName: "PopJSON.DirectJSONParser (cursor)"
+            baselineName: "Foundation.JSONDecoder (Codable)"
         )
 
         // ---------------------------------------------------------------------
@@ -927,7 +929,7 @@ func main() throws {
             title: "Suite 4: Float-Heavy Coordinates (50,000 [lon,lat] pairs)",
             bytes: payload.count,
             rows: rows,
-            baselineName: "PopJSON.DirectJSONParser -> [(Double,Double)]"
+            baselineName: "Foundation.JSONDecoder -> [[Double]]"
         )
 
         // ---------------------------------------------------------------------
