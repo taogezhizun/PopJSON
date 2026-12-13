@@ -1,0 +1,15 @@
+{
+  "originHash" : "e04048588046b94041d00f00fe2ce43e921d49f56a9a207a0d67d09d09d9a2c2",
+  "pins" : [
+    {
+      "identity" : "swift-yyjson",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/mattt/swift-yyjson.git",
+      "state" : {
+        "revision" : "03a9d765e20eb1f8cc21195fa16ab9f11e403ff1",
+        "version" : "0.6.1"
+      }
+    }
+  ],
+  "version" : 3
+}
