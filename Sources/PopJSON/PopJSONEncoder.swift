@@ -149,6 +149,15 @@ private struct PopJSONEncodingState {
     var nextGeneration: UInt32 = 1
     var flags: UInt8 = 0
     var structuralErrorMessage: StaticString? = nil
+    // 1-slot O(1) cache for reopening the immediately trailing closed nested container.
+    var lastClosedParentDepth: Int = -1
+    var lastClosedKeyStart: Int = -1
+    var lastClosedKeyLen: Int = 0
+    var lastClosedStartOffset: Int = -1
+    var lastClosedEndOffset: Int = -1
+    var lastClosedElementCount: Int = 0
+    var lastClosedKeyBloom: UInt64 = 0
+    var lastClosedIsObject: Bool = false
 
     init(
         escapeSlashes: Bool,
@@ -232,6 +241,16 @@ private struct PopJSONEncodingState {
         } else {
             setOverflowPathStep(at: depth, step: step)
         }
+    }
+
+    @inline(__always)
+    private func pathKeyByteOffset(at depth: Int) -> Int {
+        if depth < 64 {
+            return inlinePath[depth].keyByteOffset
+        }
+        let idx = depth &- 64
+        guard let ovp = overflowPath, idx < overflowPathCap else { return -1 }
+        return ovp[idx].keyByteOffset
     }
 
     @inline(never)
@@ -555,22 +574,46 @@ private struct PopJSONEncodingState {
             let isObj: Bool
             let tableSlot: Int32
             let poppedStartOffset: Int
+            let poppedElemCount: Int
+            let poppedKeyBloom: UInt64
             if scopeDepth < 64 {
                 let bit = UInt64(1) &<< scopeDepth
                 isObj = (scopeIsObject & bit) != 0
                 tableSlot = scopeMeta[scopeDepth].keyTableSlot
                 poppedStartOffset = scopeMeta[scopeDepth].startOffset
+                poppedElemCount = scopeMeta[scopeDepth].elementCount
+                poppedKeyBloom = scopeMeta[scopeDepth].keyBloom
             } else {
                 overflowCount &-= 1
                 let popped = overflowScopes![overflowCount]
                 isObj = popped.isObject
                 tableSlot = popped.keyTableSlot
                 poppedStartOffset = popped.startOffset
+                poppedElemCount = popped.elementCount
+                poppedKeyBloom = popped.keyBloom
             }
             if tableSlot >= 0 {
                 releaseKeyTableSlot(tableSlot, objStart: poppedStartOffset)
             }
             raw.writeByte(isObj ? 0x7D : 0x5D)
+            let parentD = scopeDepth &- 1
+            if parentD >= 0 && isObject(at: parentD) {
+                let keyStart = pathKeyByteOffset(at: parentD)
+                if keyStart >= 0 && poppedStartOffset > keyStart &+ 2 && raw.buffer[poppedStartOffset &- 1] == 0x3A {
+                    lastClosedParentDepth = parentD
+                    lastClosedKeyStart = keyStart
+                    lastClosedKeyLen = (poppedStartOffset &- 1) &- keyStart
+                    lastClosedStartOffset = poppedStartOffset
+                    lastClosedEndOffset = raw.count
+                    lastClosedElementCount = poppedElemCount
+                    lastClosedKeyBloom = poppedKeyBloom
+                    lastClosedIsObject = isObj
+                } else {
+                    lastClosedParentDepth = -1
+                }
+            } else {
+                lastClosedParentDepth = -1
+            }
         }
     }
 
@@ -648,6 +691,7 @@ private struct PopJSONEncodingState {
         raw.count = writePos
         keyTablePool![slotIdx].deadCount = 0
         keyTablePool![slotIdx].deadBytes = 0
+        lastClosedParentDepth = -1
     }
 
     /// Compacts accumulated dead spans while a wide object is still open and rebuilds
@@ -1003,6 +1047,7 @@ private struct PopJSONEncodingState {
                     raw.count &-= removed
                     curMemberStart &-= removed
                     curKeyStart &-= removed
+                    lastClosedParentDepth = -1
                     replaced = true
                     break
                 } else {
@@ -1076,13 +1121,64 @@ private struct PopJSONEncodingState {
         }
     }
 
+    @inline(__always)
+    private mutating func pushReopenedScope(
+        startOffset: Int,
+        isObject: Bool,
+        hasElements: Bool,
+        elementCount: Int,
+        keyBloom: UInt64
+    ) -> (depth: Int, generation: UInt32) {
+        let d = scopeDepth
+        let gen = nextGeneration
+        nextGeneration = gen == UInt32.max ? 1 : (gen &+ 1)
+        if d < 64 {
+            let bit = UInt64(1) &<< d
+            if isObject {
+                scopeIsObject |= bit
+            } else {
+                scopeIsObject &= ~bit
+            }
+            if hasElements {
+                scopeHasElements |= bit
+            } else {
+                scopeHasElements &= ~bit
+            }
+            scopeMeta[d] = ScopeMeta(
+                generation: gen,
+                keyTableSlot: -1,
+                startOffset: startOffset,
+                elementCount: elementCount,
+                keyBloom: keyBloom
+            )
+        } else {
+            appendOverflowScope(OverflowScope(
+                isObject: isObject,
+                hasElements: hasElements,
+                generation: gen,
+                keyTableSlot: -1,
+                startOffset: startOffset,
+                elementCount: elementCount,
+                keyBloom: keyBloom
+            ))
+        }
+        scopeDepth = d &+ 1
+        return (d, gen)
+    }
+
     @inline(never)
     private mutating func reopenExistingScope(startOffset: Int, isObject: Bool) -> (depth: Int, generation: UInt32) {
         let contentStart = startOffset &+ 1
         let hasElems = raw.count > contentStart
         var elemCount = 0
         var bloom: UInt64 = 0
-        if hasElems {
+        if startOffset == lastClosedStartOffset
+            && (raw.count &+ 1) == lastClosedEndOffset
+            && isObject == lastClosedIsObject {
+            elemCount = lastClosedElementCount
+            bloom = lastClosedKeyBloom
+            lastClosedParentDepth = -1
+        } else if hasElems {
             var pos = contentStart
             if isObject {
                 while pos < raw.count {
@@ -1102,41 +1198,25 @@ private struct PopJSONEncodingState {
                 }
             }
         }
-        let d = scopeDepth
-        let gen = nextGeneration
-        nextGeneration = gen == UInt32.max ? 1 : (gen &+ 1)
-        if d < 64 {
-            let bit = UInt64(1) &<< d
-            if isObject {
-                scopeIsObject |= bit
-            } else {
-                scopeIsObject &= ~bit
-            }
-            if hasElems {
-                scopeHasElements |= bit
-            } else {
-                scopeHasElements &= ~bit
-            }
-            scopeMeta[d] = ScopeMeta(
-                generation: gen,
-                keyTableSlot: -1,
-                startOffset: startOffset,
-                elementCount: elemCount,
-                keyBloom: bloom
-            )
-        } else {
-            appendOverflowScope(OverflowScope(
-                isObject: isObject,
-                hasElements: hasElems,
-                generation: gen,
-                keyTableSlot: -1,
-                startOffset: startOffset,
-                elementCount: elemCount,
-                keyBloom: bloom
-            ))
+        return pushReopenedScope(
+            startOffset: startOffset,
+            isObject: isObject,
+            hasElements: hasElems,
+            elementCount: elemCount,
+            keyBloom: bloom
+        )
+    }
+
+    @inline(__always)
+    private func encodedKeyEqualsUnescaped(at keyStart: Int, len keyLen: Int, plainKey key: String) -> Bool {
+        let innerLen = keyLen &- 2
+        guard innerLen >= 0 else { return false }
+        var k = key
+        return k.withUTF8 { utf8 in
+            guard utf8.count == innerLen else { return false }
+            if innerLen == 0 { return true }
+            return memcmp(raw.buffer.advanced(by: keyStart &+ 1), utf8.baseAddress!, innerLen) == 0
         }
-        scopeDepth = d &+ 1
-        return (d, gen)
     }
 
     @inline(__always)
@@ -1147,9 +1227,30 @@ private struct PopJSONEncodingState {
         keyInt: Int?,
         isObject: Bool
     ) -> (depth: Int, generation: UInt32) {
-        guard let prefix = try? prepareKeyedElement(depth: depth, generation: generation, key: key) else {
+        guard (try? prepareActiveScope(depth: depth, generation: generation)) != nil else {
             return (-1, 0)
         }
+        // O(1) fast path: reopening the immediately trailing closed nested container for the same key.
+        if lastClosedParentDepth == depth
+            && lastClosedEndOffset == raw.count
+            && lastClosedIsObject == isObject
+            && encodedKeyEqualsUnescaped(at: lastClosedKeyStart, len: lastClosedKeyLen, plainKey: key) {
+            let startOffset = lastClosedStartOffset
+            let elemCount = lastClosedElementCount
+            let bloom = lastClosedKeyBloom
+            let keyStart = lastClosedKeyStart
+            lastClosedParentDepth = -1
+            raw.count &-= 1
+            setPathStep(at: depth, keyByteOffset: keyStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
+            return pushReopenedScope(
+                startOffset: startOffset,
+                isObject: isObject,
+                hasElements: raw.count > (startOffset &+ 1),
+                elementCount: elemCount,
+                keyBloom: bloom
+            )
+        }
+        let prefix = writeKeyedPrefixUnchecked(depth: depth, key: key)
         if depth < 64 {
             let meta = scopeMeta.advanced(by: depth)
             let count = meta.pointee.elementCount
@@ -1251,6 +1352,7 @@ private struct PopJSONEncodingState {
                             memmove(raw.buffer.advanced(by: mStart), raw.buffer.advanced(by: removeEnd), tailLen)
                         }
                         raw.count &-= removed
+                        lastClosedParentDepth = -1
                         setPathStep(at: depth, keyByteOffset: prefix.keyStart &- removed, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
                         return reopenExistingScope(startOffset: newScopeStart &- removed, isObject: isObject)
                     }
@@ -1261,6 +1363,7 @@ private struct PopJSONEncodingState {
                         memmove(raw.buffer.advanced(by: mStart), raw.buffer.advanced(by: removeEnd), tailLen)
                     }
                     raw.count &-= removed
+                    lastClosedParentDepth = -1
                     setPathStep(at: depth, keyByteOffset: prefix.keyStart &- removed, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
                     return isObject ? openObject() : openArray()
                 }
@@ -1324,22 +1427,47 @@ private struct PopJSONEncodingState {
                         buckets[b].keyOffset = prefix.keyStart &- objStart
                         let innerStart = oldValStart &+ 1
                         let innerLen = (oldValEnd &- 1) &- innerStart
-                        let newScopeStart = raw.count
+                        var finalKeyStart = prefix.keyStart
+                        var finalScopeStart = raw.count
                         raw.writeByte(openByte)
                         if innerLen > 0 {
                             raw.ensureCapacity(innerLen)
                             memcpy(raw.buffer.advanced(by: raw.count), raw.buffer.advanced(by: innerStart), innerLen)
                             raw.count &+= innerLen
                         }
-                        setPathStep(at: depth, keyByteOffset: prefix.keyStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
-                        return reopenExistingScope(startOffset: newScopeStart, isObject: isObject)
+                        let deadBytes = keyTablePool![slotIdx].deadBytes
+                        let scopeBytes = raw.count &- objStart
+                        if deadBytes >= Self.midScopeCompactMinBytes && deadBytes &* 3 >= scopeBytes {
+                            raw.writeByte(closeByte)
+                            let oldCount = raw.count
+                            finalKeyStart = compactDeadRangesMidScope(
+                                slotIdx: slotIdx,
+                                objStart: objStart,
+                                trailingKeyStart: prefix.keyStart
+                            )
+                            let removed = oldCount &- raw.count
+                            finalScopeStart &-= removed
+                            raw.count &-= 1
+                        }
+                        setPathStep(at: depth, keyByteOffset: finalKeyStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
+                        return reopenExistingScope(startOffset: finalScopeStart, isObject: isObject)
                     }
                     appendDeadRange(
                         slotIdx: slotIdx,
                         range: DeadRange(start: existing.keyOffset, end: removeEnd &- objStart)
                     )
                     buckets[b].keyOffset = prefix.keyStart &- objStart
-                    setPathStep(at: depth, keyByteOffset: prefix.keyStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
+                    var finalKeyStart = prefix.keyStart
+                    let deadBytes = keyTablePool![slotIdx].deadBytes
+                    let scopeBytes = raw.count &- objStart
+                    if deadBytes >= Self.midScopeCompactMinBytes && deadBytes &* 3 >= scopeBytes {
+                        finalKeyStart = compactDeadRangesMidScope(
+                            slotIdx: slotIdx,
+                            objStart: objStart,
+                            trailingKeyStart: prefix.keyStart
+                        )
+                    }
+                    setPathStep(at: depth, keyByteOffset: finalKeyStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
                     return isObject ? openObject() : openArray()
                 }
             }
@@ -1384,6 +1512,7 @@ private struct PopJSONEncodingState {
         scopeHasElements = cp.scopeHasElements
         overflowCount = cp.overflowCount
         flags = cp.flags
+        lastClosedParentDepth = -1
         if !hasStructuralError {
             structuralErrorMessage = nil
         }
@@ -1489,23 +1618,74 @@ private struct PopJSONEncodingState {
         }
     }
 
+    private struct NonFiniteJSONValueTrap: Error {
+        let value: Double
+        var reversedSuffix: [any CodingKey]
+    }
+
     mutating func writeJSONValue(_ value: JSONValue) throws {
+        do {
+            try writeJSONValueInner(value)
+        } catch let trap as NonFiniteJSONValueTrap {
+            var path = materializeCodingPath(depth: scopeDepth)
+            path.append(contentsOf: trap.reversedSuffix.reversed())
+            throw EncodingError.invalidValue(
+                trap.value,
+                .init(codingPath: path, debugDescription: "Unable to encode non-finite Double \(trap.value)")
+            )
+        }
+    }
+
+    mutating func writeJSONValueObject(_ dict: [String: JSONValue]) throws {
+        do {
+            raw.writeByte(0x7B)
+            var first = true
+            for (k, v) in dict {
+                raw.writeKeyElement(k, leadingComma: !first)
+                first = false
+                do {
+                    try writeJSONValueInner(v)
+                } catch var trap as NonFiniteJSONValueTrap {
+                    trap.reversedSuffix.append(PopCodingKey(stringValue: k))
+                    throw trap
+                }
+            }
+            raw.writeByte(0x7D)
+        } catch let trap as NonFiniteJSONValueTrap {
+            var path = materializeCodingPath(depth: scopeDepth)
+            path.append(contentsOf: trap.reversedSuffix.reversed())
+            throw EncodingError.invalidValue(
+                trap.value,
+                .init(codingPath: path, debugDescription: "Unable to encode non-finite Double \(trap.value)")
+            )
+        }
+    }
+
+    private mutating func writeJSONValueInner(_ value: JSONValue) throws {
         switch value {
         case .null:
             raw.writeNull()
         case .bool(let b):
             raw.writeBool(b)
         case .number(let n):
-            try writeDoubleChecked(n)
+            guard n.isFinite else {
+                throw NonFiniteJSONValueTrap(value: n, reversedSuffix: [])
+            }
+            raw.writeFiniteDouble(n)
         case .string(let s):
             raw.writeString(s)
         case .array(let arr):
             raw.writeByte(0x5B)
-            var first = true
-            for elem in arr {
-                if !first { raw.writeByte(0x2C) }
-                first = false
-                try writeJSONValue(elem)
+            var i = 0
+            while i < arr.count {
+                if i > 0 { raw.writeByte(0x2C) }
+                do {
+                    try writeJSONValueInner(arr[i])
+                } catch var trap as NonFiniteJSONValueTrap {
+                    trap.reversedSuffix.append(PopCodingKey(intValue: i))
+                    throw trap
+                }
+                i &+= 1
             }
             raw.writeByte(0x5D)
         case .object(let dict):
@@ -1514,7 +1694,12 @@ private struct PopJSONEncodingState {
             for (k, v) in dict {
                 raw.writeKeyElement(k, leadingComma: !first)
                 first = false
-                try writeJSONValue(v)
+                do {
+                    try writeJSONValueInner(v)
+                } catch var trap as NonFiniteJSONValueTrap {
+                    trap.reversedSuffix.append(PopCodingKey(stringValue: k))
+                    throw trap
+                }
             }
             raw.writeByte(0x7D)
         }
@@ -1616,15 +1801,7 @@ private struct PopJSONEncodingState {
             return true
         }
         if T.self == [String: JSONValue].self {
-            let dict = value as! [String: JSONValue]
-            state.pointee.raw.writeByte(0x7B)
-            var first = true
-            for (k, v) in dict {
-                state.pointee.raw.writeKeyElement(k, leadingComma: !first)
-                first = false
-                try state.pointee.writeJSONValue(v)
-            }
-            state.pointee.raw.writeByte(0x7D)
+            try state.pointee.writeJSONValueObject(value as! [String: JSONValue])
             return true
         }
         if T.self == Data.self {

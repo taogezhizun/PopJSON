@@ -1603,6 +1603,121 @@ import Testing
         }
     }
 
+    @Test("v1.1.7 review regressions: O(1) trailing reopen cache, nested watermark compaction, embedded JSONValue non-finite path, typed end-of-array valueNotFound, fast numeric array tree boxing")
+    func review117Regressions() throws {
+        struct DynKey: CodingKey {
+            let stringValue: String
+            var intValue: Int? { nil }
+            init(_ s: String) { self.stringValue = s }
+            init(stringValue: String) { self.stringValue = stringValue }
+            init?(intValue: Int) { nil }
+        }
+
+        // 1. Repeated trailing nestedUnkeyedContainer reopen preserves exact count and order.
+        enum ArrayKey: String, CodingKey { case values, extra }
+        struct ReopenSeries: Encodable {
+            let count: Int
+            func encode(to encoder: Encoder) throws {
+                var root = encoder.container(keyedBy: ArrayKey.self)
+                try root.encode("hdr", forKey: .extra)
+                for i in 0..<count {
+                    var c = root.nestedUnkeyedContainer(forKey: .values)
+                    #expect(c.count == i)
+                    try c.encode(i)
+                }
+            }
+        }
+        let seriesModel = ReopenSeries(count: 512)
+        let fSeries = try JSONValue.decode(from: JSONEncoder().encode(seriesModel))
+        let pSeries = try JSONValue.decode(from: PopJSONEncoder().encode(seriesModel))
+        #expect(pSeries == fSeries)
+
+        // 2. Multi-round non-trailing nestedContainer updates trigger mid-scope compaction cleanly.
+        enum InnerKey: String, CodingKey { case text }
+        struct NestedLargeRounds: Encodable {
+            let rounds: Int
+            let keys: Int
+            func encode(to encoder: Encoder) throws {
+                var root = encoder.container(keyedBy: DynKey.self)
+                for r in 0..<rounds {
+                    let payload = String(repeating: String(r), count: 8192)
+                    for i in 0..<keys {
+                        var inner = root.nestedContainer(keyedBy: InnerKey.self, forKey: DynKey("field_\(i)"))
+                        try inner.encode(payload, forKey: .text)
+                    }
+                }
+            }
+        }
+        let nestedData = try PopJSONEncoder().encode(NestedLargeRounds(rounds: 4, keys: 64))
+        #expect(nestedData.filter { $0 == 0x3A }.count == 128) // 64 outer + 64 inner "text"
+        let nestedDecoded = try JSONDecoder().decode([String: [String: String]].self, from: nestedData)
+        #expect(nestedDecoded.count == 64)
+        let expectedText = String(repeating: "3", count: 8192)
+        for i in 0..<64 {
+            #expect(nestedDecoded["field_\(i)"] == ["text": expectedText])
+        }
+
+        // 3. Embedded non-finite JSONValue rejected with full nested codingPath across PopJSONEncoder & JSONValueEncoder.
+        struct Envelope<T: Encodable>: Encodable { let body: T }
+        for bad in [Double.nan, Double.infinity, -Double.infinity] {
+            let embedded = Envelope(body: JSONValue.object(["samples": .array([.number(1), .number(bad)])]))
+            let fErr = Self.captureEncodeInvalidPath { try JSONEncoder().encode(embedded) }
+            let pErr = Self.captureEncodeInvalidPath { try PopJSONEncoder().encode(embedded) }
+            let tErr = Self.captureEncodeInvalidPath { _ = try JSONValueEncoder().encode(embedded); return Data() }
+            #expect(fErr == "invalid:body/samples/Index 1")
+            #expect(pErr == fErr)
+            #expect(tErr == fErr)
+
+            let dictEmbedded = Envelope(body: ["samples": JSONValue.array([.number(1), .number(bad)])])
+            let pDictErr = Self.captureEncodeInvalidPath { try PopJSONEncoder().encode(dictEmbedded) }
+            let tDictErr = Self.captureEncodeInvalidPath { _ = try JSONValueEncoder().encode(dictEmbedded); return Data() }
+            #expect(pDictErr == "invalid:body/samples/Index 1")
+            #expect(tDictErr == "invalid:body/samples/Index 1")
+        }
+
+        // 4. End-of-array valueNotFound reports the exact requested type (not Any).
+        struct EndReader<T: Decodable>: Decodable {
+            let result: String
+            init(from decoder: Decoder) throws {
+                var c = try decoder.unkeyedContainer()
+                _ = try c.decode(Int.self)
+                do {
+                    _ = try c.decode(T.self)
+                    result = "accepted"
+                } catch DecodingError.valueNotFound(let type, let ctx) {
+                    result = String(describing: type) + ":" + ctx.codingPath.map(\.stringValue).joined(separator: "/")
+                }
+            }
+        }
+        let endInput = Data("[1]".utf8)
+        let fEndInt = try JSONDecoder().decode(EndReader<Int>.self, from: endInput).result
+        let pEndInt = try PopJSONDecoder().decode(EndReader<Int>.self, from: endInput).result
+        let tEndInt = try JSONValueDecoder().decode(EndReader<Int>.self, from: JSONValue.decode(from: endInput)).result
+        #expect(fEndInt == "Int:Index 1")
+        #expect(pEndInt == fEndInt)
+        #expect(tEndInt == fEndInt)
+
+        let fEndStr = try JSONDecoder().decode(EndReader<String>.self, from: endInput).result
+        let pEndStr = try PopJSONDecoder().decode(EndReader<String>.self, from: endInput).result
+        #expect(pEndStr == fEndStr)
+
+        // 5. Fast homogeneous numeric array boxing in JSONValueEncoder matches Foundation byte->tree bit-for-bit.
+        let floats: [Float] = [Float(-0.0), 0, 0.1, 19.99, -123.45, Float.leastNonzeroMagnitude, Float.greatestFiniteMagnitude]
+        let decimals: [Decimal] = [
+            0, Decimal(7) / 100, Decimal(11) / 100, Decimal(1999) / 100,
+            Decimal(string: "-12345678901234567890.12345", locale: Locale(identifier: "en_US_POSIX"))!,
+            Decimal(string: "1e-120", locale: Locale(identifier: "en_US_POSIX"))!,
+        ]
+        let doubles: [Double] = [-0.0, 0.0, 0.1, 19.99, 1e-308, 1e308]
+        #expect(try JSONValueEncoder().encode(floats) == JSONValue.decode(from: JSONEncoder().encode(floats)))
+        #expect(try JSONValueEncoder().encode(decimals) == JSONValue.decode(from: JSONEncoder().encode(decimals)))
+        #expect(try JSONValueEncoder().encode(doubles) == JSONValue.decode(from: JSONEncoder().encode(doubles)))
+        #expect(try JSONValueEncoder().encode([[1.0, 2.5], [-3.25]]) == JSONValue.decode(from: JSONEncoder().encode([[1.0, 2.5], [-3.25]])))
+        #expect(throws: EncodingError.self) { _ = try JSONValueEncoder().encode([1.0, Double.nan]) }
+        #expect(throws: EncodingError.self) { _ = try JSONValueEncoder().encode([Float(1), Float.infinity]) }
+        #expect(throws: EncodingError.self) { _ = try JSONValueEncoder().encode([Decimal(1), Decimal.nan]) }
+    }
+
     private static func captureEncodeInvalidPath(_ operation: () throws -> Data) -> String {
         do {
             _ = try operation()

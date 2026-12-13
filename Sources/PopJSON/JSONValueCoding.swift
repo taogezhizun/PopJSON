@@ -56,30 +56,125 @@ private final class JSONValueEncoding: Encoder {
     }
 
     static func box<T: Encodable>(_ value: T, codingPath: [any CodingKey]) throws -> JSONValue {
-        switch value {
-        case let json as JSONValue:
-            return json
-        case let data as Data:
-            return .string(data.base64EncodedString())
-        case let url as URL:
-            return .string(url.absoluteString)
-        case let float as Float:
-            return try checkedFloat(float, codingPath: codingPath)
-        case let decimal as Decimal:
-            guard !decimal.isNaN,
-                  let double = Double(decimal.description),
-                  double.isFinite else {
-                throw EncodingError.invalidValue(decimal, EncodingError.Context(
-                    codingPath: codingPath,
-                    debugDescription: "Unable to encode non-finite Decimal directly in JSON."
-                ))
-            }
-            return .number(double)
-        default:
-            let encoder = JSONValueEncoding(codingPath: codingPath)
-            try value.encode(to: encoder)
-            return encoder.value
+        if T.self == String.self {
+            return .string(value as! String)
         }
+        if T.self == Int.self {
+            return .number(Double(value as! Int))
+        }
+        if T.self == Double.self {
+            return try checkedNumber(value as! Double, codingPath: codingPath)
+        }
+        if T.self == Bool.self {
+            return .bool(value as! Bool)
+        }
+        if T.self == Float.self {
+            return try checkedFloat(value as! Float, codingPath: codingPath)
+        }
+        if T.self == Decimal.self {
+            return try checkedDecimal(value as! Decimal, codingPath: codingPath)
+        }
+        if T.self == Int64.self {
+            return .number(Double(value as! Int64))
+        }
+        if T.self == UInt64.self {
+            return .number(Double(value as! UInt64))
+        }
+        if T.self == JSONValue.self {
+            return try validateFiniteJSONValue(value as! JSONValue, basePath: codingPath)
+        }
+        if T.self == [String: JSONValue].self {
+            let dict = value as! [String: JSONValue]
+            return try validateFiniteJSONValue(.object(dict), basePath: codingPath)
+        }
+        if T.self == Data.self {
+            return .string((value as! Data).base64EncodedString())
+        }
+        if T.self == URL.self {
+            return .string((value as! URL).absoluteString)
+        }
+        if T.self == [Double].self {
+            let arr = value as! [Double]
+            var out: [JSONValue] = []
+            out.reserveCapacity(arr.count)
+            for i in 0..<arr.count {
+                let v = arr[i]
+                guard v.isFinite else {
+                    throw nonFiniteError(v, codingPath: codingPath + [JSONValueIndexKey(i)])
+                }
+                out.append(.number(v))
+            }
+            return .array(out)
+        }
+        if T.self == [Float].self {
+            let arr = value as! [Float]
+            var out: [JSONValue] = []
+            out.reserveCapacity(arr.count)
+            for i in 0..<arr.count {
+                let v = arr[i]
+                guard v.isFinite else {
+                    throw nonFiniteError(v, codingPath: codingPath + [JSONValueIndexKey(i)])
+                }
+                out.append(.number(floatToFiniteDouble(v)))
+            }
+            return .array(out)
+        }
+        if T.self == [Decimal].self {
+            let arr = value as! [Decimal]
+            var out: [JSONValue] = []
+            out.reserveCapacity(arr.count)
+            for i in 0..<arr.count {
+                let dec = arr[i]
+                guard let d = decimalToFiniteDouble(dec) else {
+                    throw nonFiniteError(dec, codingPath: codingPath + [JSONValueIndexKey(i)])
+                }
+                out.append(.number(d))
+            }
+            return .array(out)
+        }
+        if T.self == [Int].self {
+            let arr = value as! [Int]
+            var out: [JSONValue] = []
+            out.reserveCapacity(arr.count)
+            for v in arr { out.append(.number(Double(v))) }
+            return .array(out)
+        }
+        if T.self == [String].self {
+            let arr = value as! [String]
+            var out: [JSONValue] = []
+            out.reserveCapacity(arr.count)
+            for s in arr { out.append(.string(s)) }
+            return .array(out)
+        }
+        if T.self == [Bool].self {
+            let arr = value as! [Bool]
+            var out: [JSONValue] = []
+            out.reserveCapacity(arr.count)
+            for b in arr { out.append(.bool(b)) }
+            return .array(out)
+        }
+        if T.self == [[Double]].self {
+            let mat = value as! [[Double]]
+            var out: [JSONValue] = []
+            out.reserveCapacity(mat.count)
+            for r in 0..<mat.count {
+                let row = mat[r]
+                var inner: [JSONValue] = []
+                inner.reserveCapacity(row.count)
+                for c in 0..<row.count {
+                    let v = row[c]
+                    guard v.isFinite else {
+                        throw nonFiniteError(v, codingPath: codingPath + [JSONValueIndexKey(r), JSONValueIndexKey(c)])
+                    }
+                    inner.append(.number(v))
+                }
+                out.append(.array(inner))
+            }
+            return .array(out)
+        }
+        let encoder = JSONValueEncoding(codingPath: codingPath)
+        try value.encode(to: encoder)
+        return encoder.value
     }
 
     func container<Key: CodingKey>(keyedBy type: Key.Type) -> KeyedEncodingContainer<Key> {
@@ -188,24 +283,192 @@ private final class EncodedArray {
 
 private func number<T: BinaryInteger>(_ value: T) -> JSONValue { .number(Double(value)) }
 
+@inline(never)
+private func nonFiniteError(_ value: Any, codingPath: [any CodingKey]) -> EncodingError {
+    EncodingError.invalidValue(value, EncodingError.Context(
+        codingPath: codingPath,
+        debugDescription: "Unable to encode \(value) directly in JSON."
+    ))
+}
+
+private struct NonFiniteJSONValueFailure {
+    let number: Double
+    var reversedSuffix: [any CodingKey]
+}
+
+private func findNonFinite(in value: JSONValue) -> NonFiniteJSONValueFailure? {
+    switch value {
+    case .null, .bool, .string:
+        return nil
+    case .number(let n):
+        return n.isFinite ? nil : NonFiniteJSONValueFailure(number: n, reversedSuffix: [])
+    case .array(let arr):
+        var i = 0
+        while i < arr.count {
+            if var failure = findNonFinite(in: arr[i]) {
+                failure.reversedSuffix.append(JSONValueIndexKey(i))
+                return failure
+            }
+            i &+= 1
+        }
+        return nil
+    case .object(let dict):
+        for (k, v) in dict {
+            if var failure = findNonFinite(in: v) {
+                failure.reversedSuffix.append(PopCodingKey(stringValue: k))
+                return failure
+            }
+        }
+        return nil
+    }
+}
+
+private func validateFiniteJSONValue(_ value: JSONValue, basePath: [any CodingKey]) throws -> JSONValue {
+    if let failure = findNonFinite(in: value) {
+        var fullPath = basePath
+        fullPath.append(contentsOf: failure.reversedSuffix.reversed())
+        throw nonFiniteError(failure.number, codingPath: fullPath)
+    }
+    return value
+}
+
+@inline(__always)
+private func parseShortDecimalASCII(bytes: UnsafePointer<UInt8>, count: Int) -> Double? {
+    var i = 0
+    var isNeg = false
+    if bytes[0] == 0x2D {
+        isNeg = true
+        i = 1
+    }
+    var mantissa: UInt64 = 0
+    var sigDigits = 0
+    var fracDigits = 0
+    var seenDot = false
+    var truncated = false
+    while i < count {
+        let b = bytes[i]
+        let d = b &- 0x30
+        if d <= 9 {
+            if sigDigits < 19 {
+                if d != 0 || sigDigits > 0 {
+                    mantissa = mantissa &* 10 &+ UInt64(d)
+                    sigDigits &+= 1
+                }
+            } else {
+                truncated = true
+                if !seenDot {
+                    fracDigits &-= 1
+                }
+            }
+            if seenDot && !truncated {
+                fracDigits &+= 1
+            }
+            i &+= 1
+        } else if b == 0x2E {
+            seenDot = true
+            i &+= 1
+        } else {
+            break
+        }
+    }
+    var exp = 0
+    if i < count && (bytes[i] == 0x65 || bytes[i] == 0x45) {
+        i &+= 1
+        var expNeg = false
+        if i < count {
+            if bytes[i] == 0x2D {
+                expNeg = true
+                i &+= 1
+            } else if bytes[i] == 0x2B {
+                i &+= 1
+            }
+        }
+        while i < count {
+            let d = bytes[i] &- 0x30
+            guard d <= 9 else { break }
+            exp = exp &* 10 &+ Int(d)
+            i &+= 1
+        }
+        if expNeg { exp = -exp }
+    }
+    let exp10 = exp &- fracDigits
+    if !truncated && sigDigits <= 15 && exp10 >= -22 && exp10 <= 22 {
+        let val = exp10 >= 0
+            ? Double(mantissa) * DirectJSONParser.powerOf10(exp10)
+            : Double(mantissa) / DirectJSONParser.powerOf10(-exp10)
+        return isNeg ? -val : val
+    }
+    return EiselLemire.parse(mantissa: mantissa, exp10: exp10, isNegative: isNeg, truncated: truncated)
+}
+
+@inline(__always)
+private func floatToFiniteDouble(_ value: Float) -> Double {
+    if value == 0 {
+        return Double(value)
+    }
+    let absVal = value.magnitude
+    if absVal < 16_777_216.0 && value.rounded(.towardZero) == value {
+        return Double(value)
+    }
+    var str = String(value)
+    return str.withUTF8 { utf8 in
+        guard let base = utf8.baseAddress, utf8.count > 0 else { return Double(value) }
+        return parseShortDecimalASCII(bytes: base, count: utf8.count)
+    } ?? Double(str) ?? Double(value)
+}
+
+@inline(__always)
+private func decimalToFiniteDouble(_ decimal: Decimal) -> Double? {
+    guard !decimal.isNaN else { return nil }
+    if decimal.isZero {
+        return decimal.sign == .minus ? -0.0 : 0.0
+    }
+    let len = decimal._length
+    if len <= 4 {
+        let mTuple = decimal._mantissa
+        var m: UInt64 = 0
+        if len >= 1 { m = UInt64(mTuple.0) }
+        if len >= 2 { m |= UInt64(mTuple.1) &<< 16 }
+        if len >= 3 { m |= UInt64(mTuple.2) &<< 32 }
+        if len >= 4 { m |= UInt64(mTuple.3) &<< 48 }
+        let exp10 = Int(decimal._exponent)
+        let isNeg = decimal.sign == .minus
+        if m <= 9_007_199_254_740_991 && exp10 >= -22 && exp10 <= 22 {
+            let val = exp10 >= 0
+                ? Double(m) * DirectJSONParser.powerOf10(exp10)
+                : Double(m) / DirectJSONParser.powerOf10(-exp10)
+            return isNeg ? -val : val
+        }
+        if let fast = EiselLemire.parse(mantissa: m, exp10: exp10, isNegative: isNeg) {
+            return fast
+        }
+    }
+    guard let d = Double(decimal.description), d.isFinite else { return nil }
+    return d
+}
+
+@inline(__always)
 private func checkedNumber(_ value: Double, codingPath: [any CodingKey]) throws -> JSONValue {
     guard value.isFinite else {
-        throw EncodingError.invalidValue(value, EncodingError.Context(
-            codingPath: codingPath,
-            debugDescription: "Unable to encode \(value) directly in JSON."
-        ))
+        throw nonFiniteError(value, codingPath: codingPath)
     }
     return .number(value)
 }
 
+@inline(__always)
 private func checkedFloat(_ value: Float, codingPath: [any CodingKey]) throws -> JSONValue {
     guard value.isFinite else {
-        throw EncodingError.invalidValue(value, EncodingError.Context(
-            codingPath: codingPath,
-            debugDescription: "Unable to encode \(value) directly in JSON."
-        ))
+        throw nonFiniteError(value, codingPath: codingPath)
     }
-    return .number(Double(String(value)) ?? Double(value))
+    return .number(floatToFiniteDouble(value))
+}
+
+@inline(__always)
+private func checkedDecimal(_ value: Decimal, codingPath: [any CodingKey]) throws -> JSONValue {
+    guard let double = decimalToFiniteDouble(value) else {
+        throw nonFiniteError(value, codingPath: codingPath)
+    }
+    return .number(double)
 }
 
 private struct JSONValueKeyedEncoding<Key: CodingKey>: KeyedEncodingContainerProtocol {
@@ -294,6 +557,27 @@ private struct JSONValueUnkeyedEncoding: UnkeyedEncodingContainer {
     @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
     mutating func encode(_ value: UInt128) { append(number(value)) }
     mutating func encode<T: Encodable>(_ value: T) throws {
+        if T.self == Double.self {
+            let v = value as! Double
+            guard v.isFinite else { throw nonFiniteError(v, codingPath: nextPath) }
+            append(.number(v))
+            return
+        }
+        if T.self == Float.self {
+            let v = value as! Float
+            guard v.isFinite else { throw nonFiniteError(v, codingPath: nextPath) }
+            append(.number(floatToFiniteDouble(v)))
+            return
+        }
+        if T.self == Decimal.self {
+            let dec = value as! Decimal
+            guard let d = decimalToFiniteDouble(dec) else { throw nonFiniteError(dec, codingPath: nextPath) }
+            append(.number(d))
+            return
+        }
+        if T.self == Int.self { append(.number(Double(value as! Int))); return }
+        if T.self == String.self { append(.string(value as! String)); return }
+        if T.self == Bool.self { append(.bool(value as! Bool)); return }
         append(try JSONValueEncoding.box(value, codingPath: nextPath))
     }
 

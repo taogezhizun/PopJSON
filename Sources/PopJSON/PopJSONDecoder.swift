@@ -489,7 +489,7 @@ private struct JSONTape {
     /// Allocates or reuses a stack-hosted lookup slot for a wide object (`> 16` keys).
     /// Uses a 32-slot ring rather than depth indexing so simultaneously live sibling
     /// wide containers never evict each other's hash tables.
-    @inline(__always)
+    @inline(never)
     mutating func acquireWideLookupSlot(forObject objectIndex: Int) -> UnsafeMutablePointer<KeyedLookupSlot> {
         // Fast reuse when reopening the exact same wide object container.
         let prevIdx = (nextInlineSlot &- 1) & (Self.inlineSlotCount &- 1)
@@ -2349,16 +2349,21 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
 
     var isAtEnd: Bool { tapeCursor >= endIndex }
 
-    @inline(__always)
-    private func peekValueIndex() throws -> Int {
-        guard tapeCursor < endIndex else {
-            throw DecodingError.valueNotFound(
-                Any.self,
-                .init(
-                    codingPath: tape.pointee.materializeCodingPath(pathNode: pathNode, leafStep: .arrayIndex(currentIndex)),
-                    debugDescription: "Unkeyed container is at end"
-                )
+    @inline(never)
+    private func throwEndOfArray(_ type: Any.Type) throws -> Never {
+        throw DecodingError.valueNotFound(
+            type,
+            .init(
+                codingPath: tape.pointee.materializeCodingPath(pathNode: pathNode, leafStep: .arrayIndex(currentIndex)),
+                debugDescription: "Unkeyed container is at end"
             )
+        )
+    }
+
+    @inline(__always)
+    private func peekValueIndex(for type: Any.Type) throws -> Int {
+        guard tapeCursor < endIndex else {
+            try throwEndOfArray(type)
         }
         return tapeCursor
     }
@@ -2371,14 +2376,14 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
 
     @inline(__always)
     private mutating func decodeCurrent<R>(_ body: (UnsafeMutablePointer<JSONTape>, Int, Int32, Int) throws -> R) throws -> R {
-        let idx = try peekValueIndex()
+        let idx = try peekValueIndex(for: R.self)
         let result = try body(tape, idx, pathNode, currentIndex)
         advanceCursor(past: idx)
         return result
     }
 
     mutating func decodeNil() throws -> Bool {
-        let idx = try peekValueIndex()
+        let idx = try peekValueIndex(for: Any?.self)
         if tape.pointee.entries[idx].tag == .null {
             tapeCursor &+= 1
             currentIndex &+= 1
@@ -2419,7 +2424,7 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
     mutating func decode(_ type: UInt128.Type) throws -> UInt128 { try decodeCurrent { try $0.pointee.decodeUInt128(at: $1, pathNode: $2, leafStep: .arrayIndex($3)) } }
 
     mutating func decode<T: Decodable>(_ type: T.Type) throws -> T {
-        let idx = try peekValueIndex()
+        let idx = try peekValueIndex(for: type)
         let savedNodes = tape.pointee.pathNodeCount
         let childNode = tape.pointee.pushPathNode(parent: pathNode, step: .arrayIndex(currentIndex))
         defer { tape.pointee.pathNodeCount = savedNodes }
@@ -2439,7 +2444,7 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
     mutating func nestedContainer<NestedKey: CodingKey>(
         keyedBy type: NestedKey.Type
     ) throws -> KeyedDecodingContainer<NestedKey> {
-        let idx = try peekValueIndex()
+        let idx = try peekValueIndex(for: KeyedDecodingContainer<NestedKey>.self)
         let childNode = tape.pointee.pushPathNode(parent: pathNode, step: .arrayIndex(currentIndex))
         let decoder = PopTapeDecoder(
             tape: tape,
@@ -2455,7 +2460,7 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
     }
 
     mutating func nestedUnkeyedContainer() throws -> any UnkeyedDecodingContainer {
-        let idx = try peekValueIndex()
+        let idx = try peekValueIndex(for: (any UnkeyedDecodingContainer).self)
         let childNode = tape.pointee.pushPathNode(parent: pathNode, step: .arrayIndex(currentIndex))
         let decoder = PopTapeDecoder(
             tape: tape,
@@ -2471,7 +2476,7 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
     }
 
     mutating func superDecoder() throws -> any Decoder {
-        let idx = try peekValueIndex()
+        let idx = try peekValueIndex(for: (any Decoder).self)
         let childNode = tape.pointee.pushPathNode(parent: pathNode, step: .arrayIndex(currentIndex))
         advanceCursor(past: idx)
         return PopTapeDecoder(
