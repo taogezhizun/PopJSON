@@ -285,4 +285,258 @@ import Testing
             #expect(decoded[i].bitPattern == values[i].bitPattern, "Ryu round-trip mismatch at \(i): \(values[i]) vs \(decoded[i])")
         }
     }
+
+    private final class DeepNode: Codable, Equatable {
+        let depth: Int
+        let note: String
+        let child: DeepNode?
+
+        init(depth: Int, note: String, child: DeepNode?) {
+            self.depth = depth
+            self.note = note
+            self.child = child
+        }
+
+        static func == (lhs: DeepNode, rhs: DeepNode) -> Bool {
+            lhs.depth == rhs.depth && lhs.note == rhs.note && lhs.child == rhs.child
+        }
+    }
+
+    @Test func deepNestingAndEscapedStringBoundaryPaths() throws {
+        // Depth 80 exercises both PopJSONEncoder's >64 overflowScopes and PopJSONDecoder's >32 overflowHints.
+        var node: DeepNode? = nil
+        for d in stride(from: 80, through: 1, by: -1) {
+            let note = d == 40
+                ? String(repeating: "long_escaped_\\\"segment\\\"\\n", count: 32) // > 256 bytes (heap scratch)
+                : "日本語テキスト🔥\"q\"\\\(d)" // <= 256 bytes (stack scratch) + multibyte UTF-8 run
+            node = DeepNode(depth: d, note: note, child: node)
+        }
+        let root = try #require(node)
+        let encoded = try PopJSONEncoder().encode(root)
+        #expect(try JSONDecoder().decode(DeepNode.self, from: encoded) == root)
+        #expect(try PopJSONDecoder().decode(DeepNode.self, from: encoded) == root)
+
+        // Small JSON (<= 256 bytes) exercises stack-allocated TapeEntry + stack escaped-string scratch.
+        let small = DeepNode(depth: 1, note: "東京タワー🗼 \"quote\"\nline2", child: nil)
+        let smallData = try PopJSONEncoder().encode(small)
+        #expect(smallData.count <= 256)
+        #expect(try PopJSONDecoder().decode(DeepNode.self, from: smallData) == small)
+        #expect(try JSONDecoder().decode(DeepNode.self, from: smallData) == small)
+
+        // Reject invalid UTF-8 bytes embedded inside a valid CJK run.
+        var badUTF8 = Data(#"{"depth":1,"note":"日本語"#.utf8)
+        badUTF8.append(contentsOf: [0xE3, 0x81, 0x20]) // truncated 3-byte sequence
+        badUTF8.append(contentsOf: #"テスト"}"#.utf8)
+        #expect(throws: DirectJSONError.invalidUTF8) {
+            _ = try PopJSONDecoder().decode(DeepNode.self, from: badUTF8)
+        }
+        #expect(throws: DirectJSONError.invalidUTF8) {
+            _ = try JSONValue.decode(from: badUTF8)
+        }
+    }
+
+    @Test func writerSafeReuseDecimalPrecisionEscapeSlashesAndSendable() throws {
+        // 1. DirectJSONWriter can be safely reused after finishData() without UAF.
+        let writer = DirectJSONWriter(initialCapacity: 64)
+        writer.writeString("first")
+        let first = writer.finishData()
+        #expect(String(decoding: first, as: UTF8.self) == #""first""#)
+
+        writer.writeString("second/value")
+        let second = writer.finishData()
+        #expect(String(decoding: second, as: UTF8.self) == #""second/value""#)
+        #expect(String(decoding: first, as: UTF8.self) == #""first""#)
+
+        // 2. High-precision Decimal round-trip & NaN rejection.
+        struct Amount: Codable, Equatable {
+            let exact: Decimal
+        }
+        let precise = try #require(Decimal(string: "12345678901234567890.123456789", locale: Locale(identifier: "en_US_POSIX")))
+        let amount = Amount(exact: precise)
+        let encodedDecimal = try PopJSONEncoder().encode(amount)
+        #expect(try PopJSONDecoder().decode(Amount.self, from: encodedDecimal) == amount)
+        #expect(try JSONDecoder().decode(Amount.self, from: encodedDecimal) == amount)
+        #expect(throws: EncodingError.self) {
+            _ = try PopJSONEncoder().encode(Amount(exact: .nan))
+        }
+
+        // 3. escapeSlashes across both short (<= 24) and long (> 24) strings & keys.
+        var slashEncoder = PopJSONEncoder()
+        slashEncoder.outputFormatting = [.escapeSlashes]
+        let slashPayload = [
+            "a/b": "c/d",
+            "long/key/exceeding/twenty/four/bytes": "long/value/with/multiple/slashes/0123456789/end",
+        ]
+        let slashData = try slashEncoder.encode(slashPayload)
+        let slashText = String(decoding: slashData, as: UTF8.self)
+        #expect(slashText.contains(#"a\/b"#))
+        #expect(slashText.contains(#"c\/d"#))
+        #expect(slashText.contains(#"long\/key\/exceeding\/twenty\/four\/bytes"#))
+        #expect(slashText.contains(#"long\/value\/with\/multiple\/slashes\/0123456789\/end"#))
+        #expect(try PopJSONDecoder().decode([String: String].self, from: slashData) == slashPayload)
+        #expect(try JSONDecoder().decode([String: String].self, from: slashData) == slashPayload)
+
+        // 4. Compile-time Sendable check for JSONValueEncoder / JSONValueDecoder.
+        func requireSendable<T: Sendable>(_: T) {}
+        requireSendable(JSONValueEncoder())
+        requireSendable(JSONValueDecoder())
+    }
+
+    @Test func adversarialFloatExponentsSpecialTypesAndCodableEdgeCases() throws {
+        // 1. Exponent truncation attack: 1e+10005 * 1e-100000 = 1e-89995 == 0.0 (not 1e-14!).
+        let hugeUnderflow = "1" + String(repeating: "0", count: 10_005) + "e-100000"
+        let hugeUnderflowData = Data(hugeUnderflow.utf8)
+        #expect(try PopJSONDecoder().decode(Double.self, from: hugeUnderflowData) == 0.0)
+        if case .number(let v) = try JSONValue.decode(from: hugeUnderflowData) {
+            #expect(v == 0.0)
+        } else {
+            Issue.record("Expected number for hugeUnderflow")
+        }
+        let directUnderflow: Double = try hugeUnderflowData.withUnsafeBytes { raw in
+            var scratch = DirectJSONScratch()
+            return try DirectJSONParser.withRootParser(from: raw, scratch: &scratch) { try $0.readDouble() }
+        }
+        #expect(directUnderflow == 0.0)
+
+        // Exact cancellation: 10^10005 * 10^-10005 == 1.0.
+        let hugeCancel = "1" + String(repeating: "0", count: 10_005) + "e-10005"
+        #expect(try PopJSONDecoder().decode(Double.self, from: Data(hugeCancel.utf8)) == 1.0)
+        if case .number(let v) = try JSONValue.decode(fromUTF8: hugeCancel) {
+            #expect(v == 1.0)
+        } else {
+            Issue.record("Expected number for hugeCancel")
+        }
+
+        // 2. Wrong-tag fail-closed for URL, Data(.base64), Decimal, Date(.iso8601).
+        let popDec = PopJSONDecoder()
+        #expect(throws: DecodingError.self) {
+            _ = try popDec.decode(URL.self, from: Data(#"{"relative":"https://example.com"}"#.utf8))
+        }
+        #expect(throws: DecodingError.self) {
+            _ = try popDec.decode(Data.self, from: Data("[1,2,3]".utf8))
+        }
+        var deferredDataDec = PopJSONDecoder()
+        deferredDataDec.dataDecodingStrategy = .deferredToData
+        #expect(try deferredDataDec.decode(Data.self, from: Data("[1,2,3]".utf8)) == Data([1, 2, 3]))
+
+        #expect(throws: DecodingError.self) {
+            _ = try popDec.decode(Decimal.self, from: Data(#"{"_exponent":0}"#.utf8))
+        }
+
+        var isoPopDec = PopJSONDecoder()
+        isoPopDec.dateDecodingStrategy = .iso8601
+        let isoFoundDec = JSONDecoder()
+        isoFoundDec.dateDecodingStrategy = .iso8601
+        for sample in [#""2026-01-01T00:00:00Z""#, #""2026-01-01T00:00:00.123Z""#] {
+            let d = Data(sample.utf8)
+            let popDate = try isoPopDec.decode(Date.self, from: d)
+            let foundDate = try isoFoundDec.decode(Date.self, from: d)
+            #expect(popDate == foundDate)
+        }
+        #expect(throws: Error.self) {
+            _ = try isoPopDec.decode(Date.self, from: Data("123".utf8))
+        }
+
+        // 3. Negative zero for UInt64, Int64, and Double sign bit.
+        #expect(try popDec.decode(UInt64.self, from: Data("-0".utf8)) == 0)
+        #expect(try popDec.decode(Int64.self, from: Data("-0".utf8)) == 0)
+        #expect(throws: Error.self) {
+            _ = try popDec.decode(UInt64.self, from: Data("-1".utf8))
+        }
+        #expect(try popDec.decode(Double.self, from: Data("-0.0".utf8)).bitPattern == (-0.0).bitPattern)
+
+        // 4. Unkeyed decodeNil() at end of array throws DecodingError.valueNotFound.
+        struct UnkeyedEndProbe: Decodable {
+            init(from decoder: Decoder) throws {
+                var c = try decoder.unkeyedContainer()
+                _ = try c.decodeNil()
+            }
+        }
+        #expect(throws: DecodingError.self) {
+            _ = try popDec.decode(UnkeyedEndProbe.self, from: Data("[]".utf8))
+        }
+
+        // 5. Extreme IEEE-754 boundary floats round-trip bit-exactly via Ryu + Eisel-Lemire.
+        let extremeDoubles: [Double] = [
+            0.0, -0.0,
+            Double.leastNonzeroMagnitude, -Double.leastNonzeroMagnitude,
+            Double.leastNormalMagnitude, -Double.leastNormalMagnitude,
+            Double.greatestFiniteMagnitude, -Double.greatestFiniteMagnitude,
+            (1.0).nextDown, (1.0).nextUp,
+            9.999999999999998e+307,
+        ]
+        let extremeData = try PopJSONEncoder().encode(extremeDoubles)
+        let extremeDecoded = try popDec.decode([Double].self, from: extremeData)
+        #expect(extremeDecoded.count == extremeDoubles.count)
+        for i in 0..<extremeDoubles.count {
+            #expect(extremeDecoded[i].bitPattern == extremeDoubles[i].bitPattern)
+        }
+
+        // 6. Empty key, escaped keys, empty structs, and duplicate key parity with Foundation.
+        let trickyKeys = Data(#"{"":1,"a\u0062":2,"x\"y":3}"#.utf8)
+        #expect(try popDec.decode([String: Int].self, from: trickyKeys) == ["": 1, "ab": 2, "x\"y": 3])
+
+        struct Dup: Decodable, Equatable { let a: Int }
+        let dupData = Data(#"{"a":1,"a":2}"#.utf8)
+        let dupStructPop = try popDec.decode(Dup.self, from: dupData)
+        let dupStructFound = try JSONDecoder().decode(Dup.self, from: dupData)
+        #expect(dupStructPop == dupStructFound)
+        // Dictionary decoding follows last-write-wins (matching JSONValue.decode & JSONSerialization).
+        #expect(try popDec.decode([String: Int].self, from: dupData) == ["a": 2])
+        #expect(try JSONValue.decodeObject(from: dupData) == ["a": .number(2)])
+
+        struct EmptyStruct: Codable, Equatable {}
+        let emptyData = try PopJSONEncoder().encode(EmptyStruct())
+        #expect(String(decoding: emptyData, as: UTF8.self) == "{}")
+        #expect(try popDec.decode(EmptyStruct.self, from: emptyData) == EmptyStruct())
+
+        // 7. Float overflow rejection in PopJSONDecoder & JSONValueDecoder (never silent Float.infinity).
+        struct FloatBox: Codable, Equatable { let f: Float; let opt: Float? }
+        for badFloat in ["3.5e38", "1e100", "-1e100"] {
+            #expect(throws: Error.self) { _ = try popDec.decode(Float.self, from: Data(badFloat.utf8)) }
+            #expect(throws: Error.self) { _ = try popDec.decode([Float].self, from: Data("[\(badFloat)]".utf8)) }
+            #expect(throws: Error.self) { _ = try popDec.decode(FloatBox.self, from: Data(#"{"f":\#(badFloat)}"#.utf8)) }
+            #expect(throws: Error.self) { _ = try popDec.decode(FloatBox.self, from: Data(#"{"f":1.0,"opt":\#(badFloat)}"#.utf8)) }
+        }
+        #expect(throws: DecodingError.self) {
+            _ = try JSONValueDecoder().decode(Float.self, from: .number(1e100))
+        }
+
+        // 8. Full strategy matrix: all 4 Date strategies + both Data strategies match Foundation.
+        struct StrategyPayload: Codable, Equatable {
+            let date: Date
+            let payload: Data
+        }
+        let samplePayload = StrategyPayload(
+            date: Date(timeIntervalSince1970: 1_760_000_000),
+            payload: Data([0x00, 0x7F, 0x80, 0xFF])
+        )
+        let datePairs: [(PopJSONEncoder.DateEncodingStrategy, PopJSONDecoder.DateDecodingStrategy, JSONEncoder.DateEncodingStrategy, JSONDecoder.DateDecodingStrategy)] = [
+            (.deferredToDate, .deferredToDate, .deferredToDate, .deferredToDate),
+            (.secondsSince1970, .secondsSince1970, .secondsSince1970, .secondsSince1970),
+            (.millisecondsSince1970, .millisecondsSince1970, .millisecondsSince1970, .millisecondsSince1970),
+            (.iso8601, .iso8601, .iso8601, .iso8601),
+        ]
+        for (pe, pd, fe, fd) in datePairs {
+            var popEnc = PopJSONEncoder(); popEnc.dateEncodingStrategy = pe
+            var popDecS = PopJSONDecoder(); popDecS.dateDecodingStrategy = pd
+            let foundEnc = JSONEncoder(); foundEnc.dateEncodingStrategy = fe
+            let foundDec = JSONDecoder(); foundDec.dateDecodingStrategy = fd
+
+            let pData = try popEnc.encode(samplePayload)
+            let fData = try foundEnc.encode(samplePayload)
+            #expect(try foundDec.decode(StrategyPayload.self, from: pData) == samplePayload)
+            #expect(try popDecS.decode(StrategyPayload.self, from: fData) == samplePayload)
+            #expect(try popDecS.decode(StrategyPayload.self, from: pData) == samplePayload)
+        }
+
+        var deferredPopEnc = PopJSONEncoder(); deferredPopEnc.dataEncodingStrategy = .deferredToData
+        var deferredPopDec = PopJSONDecoder(); deferredPopDec.dataDecodingStrategy = .deferredToData
+        let deferredFoundEnc = JSONEncoder(); deferredFoundEnc.dataEncodingStrategy = .deferredToData
+        let deferredFoundDec = JSONDecoder(); deferredFoundDec.dataDecodingStrategy = .deferredToData
+        let dpData = try deferredPopEnc.encode(samplePayload)
+        let dfData = try deferredFoundEnc.encode(samplePayload)
+        #expect(try deferredFoundDec.decode(StrategyPayload.self, from: dpData) == samplePayload)
+        #expect(try deferredPopDec.decode(StrategyPayload.self, from: dfData) == samplePayload)
+    }
 }

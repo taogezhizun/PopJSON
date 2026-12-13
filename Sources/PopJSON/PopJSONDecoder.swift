@@ -40,21 +40,80 @@ public struct PopJSONDecoder: Sendable {
         if type == [String: JSONValue].self {
             return try DirectJSONParser.parseObject(JSONValue.self, from: data, maxDepth: maxDepth) as! T
         }
-        guard data.count <= Int(Int32.max) else {
-            throw DirectJSONError.invalidUTF8
+        guard data.count < Int(Int32.max) else {
+            throw DecodingError.dataCorrupted(
+                .init(codingPath: [], debugDescription: "JSON payload exceeds maximum supported size (2 GiB)")
+            )
         }
         return try data.withUnsafeBytes { raw in
-            let tape = try JSONTape.build(from: raw, maxDepth: maxDepth)
-            return try withExtendedLifetime(tape) {
-                let decoder = PopTapeDecoder(
-                    tape: tape,
-                    index: 0,
-                    depth: 0,
-                    dateStrategy: dateDecodingStrategy,
-                    dataStrategy: dataDecodingStrategy
-                )
-                return try decoder.unbox(type, at: 0)
+            guard !raw.isEmpty, let rawBase = raw.baseAddress else {
+                throw DirectJSONError.emptyInput
             }
+            let bytes = rawBase.assumingMemoryBound(to: UInt8.self)
+            return try withUnsafeTemporaryAllocation(of: Int.self, capacity: 32) { hintsBuf in
+                let hintsPtr = hintsBuf.baseAddress!
+                if raw.count <= 256 {
+                    let cap = max(16, raw.count)
+                    return try withUnsafeTemporaryAllocation(of: TapeEntry.self, capacity: cap) { stackEntries in
+                        try decodeWithBuffer(
+                            bytes: bytes,
+                            byteCount: raw.count,
+                            initialEntries: stackEntries.baseAddress!,
+                            initialCapacity: cap,
+                            ownsInitialEntries: false,
+                            inlineHints: hintsPtr,
+                            type: type
+                        )
+                    }
+                } else {
+                    let cap = max(32, raw.count / 6)
+                    guard let heapRaw = malloc(cap &* MemoryLayout<TapeEntry>.stride) else {
+                        fatalError("TapeBuilder allocation failed")
+                    }
+                    let heapEntries = heapRaw.assumingMemoryBound(to: TapeEntry.self)
+                    return try decodeWithBuffer(
+                        bytes: bytes,
+                        byteCount: raw.count,
+                        initialEntries: heapEntries,
+                        initialCapacity: cap,
+                        ownsInitialEntries: true,
+                        inlineHints: hintsPtr,
+                        type: type
+                    )
+                }
+            }
+        }
+    }
+
+    @inline(__always)
+    private func decodeWithBuffer<T: Decodable>(
+        bytes: UnsafePointer<UInt8>,
+        byteCount: Int,
+        initialEntries: UnsafeMutablePointer<TapeEntry>,
+        initialCapacity: Int,
+        ownsInitialEntries: Bool,
+        inlineHints: UnsafeMutablePointer<Int>,
+        type: T.Type
+    ) throws -> T {
+        var tape = try JSONTape.build(
+            bytes: bytes,
+            byteCount: byteCount,
+            initialEntries: initialEntries,
+            initialCapacity: initialCapacity,
+            ownsInitialEntries: ownsInitialEntries,
+            inlineHints: inlineHints,
+            maxDepth: maxDepth
+        )
+        defer { tape.deallocate() }
+        return try withUnsafeMutablePointer(to: &tape) { tapePtr in
+            let decoder = PopTapeDecoder(
+                tape: tapePtr,
+                index: 0,
+                depth: 0,
+                dateStrategy: dateDecodingStrategy,
+                dataStrategy: dataDecodingStrategy
+            )
+            return try decoder.unbox(type, at: 0)
         }
     }
 }
@@ -116,18 +175,21 @@ private func fastBytesEqual(_ lhs: UnsafePointer<UInt8>, _ rhs: UnsafePointer<UI
     return memcmp(lhs, rhs, count) == 0
 }
 
-// MARK: - Raw Backing Tape (Zero Exclusivity / Zero Bounds Checks in Hot Loops)
+// MARK: - Stack-Hosted Raw Backing Tape (Zero ARC / Zero Exclusivity / Zero Bounds Checks)
 
-private final class JSONTape {
+private struct JSONTape {
+    static let inlineHintCount = 32
+
     let base: UnsafePointer<UInt8>
     let byteCount: Int
     let entries: UnsafeMutablePointer<TapeEntry>
     let entryCount: Int
-    let hints: UnsafeMutablePointer<Int>
-    let hintsCapacity: Int
-    let scratchPtr: UnsafeMutablePointer<UInt8>
-    let scratchCapacity: Int
-    private var dynamicScratch: UnsafeMutablePointer<UInt8>?
+    let ownsEntries: Bool
+    let inlineHints: UnsafeMutablePointer<Int>
+    let maxDepth: Int
+    var overflowHints: UnsafeMutablePointer<Int>? = nil
+    var overflowHintsCapacity: Int = 0
+    private var dynamicScratch: UnsafeMutablePointer<UInt8>? = nil
     private var dynamicScratchCap: Int = 0
 
     init(
@@ -135,28 +197,52 @@ private final class JSONTape {
         byteCount: Int,
         entries: UnsafeMutablePointer<TapeEntry>,
         entryCount: Int,
+        ownsEntries: Bool,
+        inlineHints: UnsafeMutablePointer<Int>,
         maxDepth: Int
     ) {
         self.base = base
         self.byteCount = byteCount
         self.entries = entries
         self.entryCount = entryCount
-        let hCap = max(64, maxDepth &+ 4)
-        self.hintsCapacity = hCap
-        self.hints = UnsafeMutablePointer<Int>.allocate(capacity: hCap)
-        self.hints.initialize(repeating: 0, count: hCap)
-        let sCap = 4096
-        self.scratchCapacity = sCap
-        self.scratchPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: sCap)
+        self.ownsEntries = ownsEntries
+        self.inlineHints = inlineHints
+        self.maxDepth = maxDepth
     }
 
-    deinit {
-        free(entries)
-        hints.deallocate()
-        scratchPtr.deallocate()
+    mutating func deallocate() {
+        if ownsEntries {
+            free(entries)
+        }
+        if let ov = overflowHints {
+            ov.deallocate()
+            overflowHints = nil
+        }
         if let dyn = dynamicScratch {
             free(dyn)
+            dynamicScratch = nil
         }
+    }
+
+    @inline(__always)
+    mutating func hintPointer(forDepth depth: Int) -> UnsafeMutablePointer<Int> {
+        if depth < Self.inlineHintCount {
+            return inlineHints.advanced(by: depth)
+        }
+        return overflowHintPointer(forDepth: depth)
+    }
+
+    @inline(never)
+    private mutating func overflowHintPointer(forDepth depth: Int) -> UnsafeMutablePointer<Int> {
+        if overflowHints == nil {
+            let cap = max(64, maxDepth &+ 4)
+            let ptr = UnsafeMutablePointer<Int>.allocate(capacity: cap)
+            ptr.initialize(repeating: 0, count: cap)
+            overflowHints = ptr
+            overflowHintsCapacity = cap
+        }
+        let clamped = depth < overflowHintsCapacity ? depth : (overflowHintsCapacity &- 1)
+        return overflowHints!.advanced(by: clamped)
     }
 
     @inline(__always)
@@ -171,7 +257,7 @@ private final class JSONTape {
     // MARK: - Scalar Decoders from Tape
 
     @inline(__always)
-    func decodeString(at index: Int) throws -> String {
+    mutating func decodeString(at index: Int) throws -> String {
         let entry = entries[index]
         guard entry.tag == .string else {
             throw DirectJSONError.typeMismatch(expected: "String")
@@ -188,12 +274,9 @@ private final class JSONTape {
         return try decodeEscapedString(start: start, length: len)
     }
 
-    private func scratchBuffer(minCapacity: Int) -> UnsafeMutablePointer<UInt8> {
-        if minCapacity <= scratchCapacity {
-            return scratchPtr
-        }
+    private mutating func scratchBuffer(minCapacity: Int) -> UnsafeMutablePointer<UInt8> {
         if minCapacity > dynamicScratchCap {
-            let newCap = max(minCapacity, dynamicScratchCap &* 2)
+            let newCap = JSONByteScanner.grownCapacity(current: dynamicScratchCap, minCapacity: minCapacity, floor: 4096)
             let raw = dynamicScratch == nil ? malloc(newCap) : realloc(dynamicScratch, newCap)
             guard let raw else { fatalError("JSONTape scratch allocation failed") }
             dynamicScratch = raw.assumingMemoryBound(to: UInt8.self)
@@ -202,8 +285,21 @@ private final class JSONTape {
         return dynamicScratch!
     }
 
-    func decodeEscapedString(start: Int, length: Int) throws -> String {
+    mutating func decodeEscapedString(start: Int, length: Int) throws -> String {
+        if length <= 256 {
+            return try withUnsafeTemporaryAllocation(of: UInt8.self, capacity: max(1, length)) { buf in
+                try decodeEscapedStringInto(dst: buf.baseAddress!, start: start, length: length)
+            }
+        }
         let dst = scratchBuffer(minCapacity: length)
+        return try decodeEscapedStringInto(dst: dst, start: start, length: length)
+    }
+
+    private func decodeEscapedStringInto(
+        dst: UnsafeMutablePointer<UInt8>,
+        start: Int,
+        length: Int
+    ) throws -> String {
         var outLen = 0
         var i = start
         let end = start &+ length
@@ -230,16 +326,16 @@ private final class JSONTape {
                 case 0x72: dst[outLen] = 0x0D; outLen &+= 1
                 case 0x74: dst[outLen] = 0x09; outLen &+= 1
                 case 0x75:
-                    let unit = parseHex4(at: i)
+                    let unit = JSONByteScanner.parseHex4Unchecked(bytes: base, at: i)
                     i &+= 4
                     if unit >= 0xD800 && unit <= 0xDBFF {
                         i &+= 2 // skip \u
-                        let low = parseHex4(at: i)
+                        let low = JSONByteScanner.parseHex4Unchecked(bytes: base, at: i)
                         i &+= 4
                         let scalarValue = 0x10000 &+ ((UInt32(unit &- 0xD800) &<< 10) | UInt32(low &- 0xDC00))
-                        outLen = writeUTF8Scalar(scalarValue, to: dst, at: outLen)
+                        outLen = JSONByteScanner.writeUTF8Scalar(scalarValue, to: dst, at: outLen)
                     } else {
-                        outLen = writeUTF8Scalar(UInt32(unit), to: dst, at: outLen)
+                        outLen = JSONByteScanner.writeUTF8Scalar(UInt32(unit), to: dst, at: outLen)
                     }
                 default:
                     throw DirectJSONError.invalidEscape(offset: i)
@@ -255,43 +351,7 @@ private final class JSONTape {
     }
 
     @inline(__always)
-    private func parseHex4(at offset: Int) -> UInt16 {
-        func hex(_ b: UInt8) -> UInt16 {
-            if b <= 0x39 { return UInt16(b &- 0x30) }
-            if b <= 0x46 { return UInt16(b &- 0x41 &+ 10) }
-            return UInt16(b &- 0x61 &+ 10)
-        }
-        return (hex(base[offset]) &<< 12)
-            | (hex(base[offset &+ 1]) &<< 8)
-            | (hex(base[offset &+ 2]) &<< 4)
-            | hex(base[offset &+ 3])
-    }
-
-    @inline(__always)
-    private func writeUTF8Scalar(_ v: UInt32, to dst: UnsafeMutablePointer<UInt8>, at pos: Int) -> Int {
-        if v < 0x80 {
-            dst[pos] = UInt8(truncatingIfNeeded: v)
-            return pos &+ 1
-        } else if v < 0x800 {
-            dst[pos] = UInt8(0xC0 | (v >> 6))
-            dst[pos &+ 1] = UInt8(0x80 | (v & 0x3F))
-            return pos &+ 2
-        } else if v < 0x10000 {
-            dst[pos] = UInt8(0xE0 | (v >> 12))
-            dst[pos &+ 1] = UInt8(0x80 | ((v >> 6) & 0x3F))
-            dst[pos &+ 2] = UInt8(0x80 | (v & 0x3F))
-            return pos &+ 3
-        } else {
-            dst[pos] = UInt8(0xF0 | (v >> 18))
-            dst[pos &+ 1] = UInt8(0x80 | ((v >> 12) & 0x3F))
-            dst[pos &+ 2] = UInt8(0x80 | ((v >> 6) & 0x3F))
-            dst[pos &+ 3] = UInt8(0x80 | (v & 0x3F))
-            return pos &+ 4
-        }
-    }
-
-    @inline(__always)
-    func keyEquals(
+    mutating func keyEquals(
         at keyIndex: Int,
         utf8Base: UnsafePointer<UInt8>?,
         length: Int,
@@ -360,6 +420,24 @@ private final class JSONTape {
     }
 
     @inline(__always)
+    func decodeSigned<T: FixedWidthInteger & SignedInteger>(_ type: T.Type, at index: Int) throws -> T {
+        let v = try decodeInt64(at: index)
+        guard let exact = T(exactly: v) else {
+            throw DirectJSONError.typeMismatch(expected: String(describing: type))
+        }
+        return exact
+    }
+
+    @inline(__always)
+    func decodeUnsigned<T: FixedWidthInteger & UnsignedInteger>(_ type: T.Type, at index: Int) throws -> T {
+        let v = try decodeUInt64(at: index)
+        guard let exact = T(exactly: v) else {
+            throw DirectJSONError.typeMismatch(expected: String(describing: type))
+        }
+        return exact
+    }
+
+    @inline(__always)
     func decodeUInt64(at index: Int) throws -> UInt64 {
         let entry = entries[index]
         guard entry.tag == .number else {
@@ -374,8 +452,12 @@ private final class JSONTape {
         }
         var p = Int(entry.a)
         let end = p &+ Int(entry.b)
-        guard base[p] != 0x2D else {
-            throw DirectJSONError.typeMismatch(expected: "UInt64")
+        let isNeg: Bool
+        if base[p] == 0x2D {
+            isNeg = true
+            p &+= 1
+        } else {
+            isNeg = false
         }
         var mag: UInt64 = 0
         while p < end {
@@ -388,7 +470,20 @@ private final class JSONTape {
             mag = m2
             p &+= 1
         }
+        if isNeg && mag != 0 {
+            throw DirectJSONError.typeMismatch(expected: "UInt64")
+        }
         return mag
+    }
+
+    @inline(__always)
+    func decodeFloat(at index: Int) throws -> Float {
+        let d = try decodeDouble(at: index)
+        let f = Float(d)
+        guard f.isFinite else {
+            throw DirectJSONError.typeMismatch(expected: "Float")
+        }
+        return f
     }
 
     @inline(__always)
@@ -446,6 +541,7 @@ private final class JSONTape {
             }
         }
 
+        var expOverflowed = false
         if p < end, base[p] == 0x65 || base[p] == 0x45 {
             p &+= 1
             var expNeg = false
@@ -456,36 +552,31 @@ private final class JSONTape {
             var parsedExp = 0
             while p < end {
                 let d = base[p] &- 0x30
-                if parsedExp < 10_000 {
+                if parsedExp < 100_000_000 {
                     parsedExp = parsedExp &* 10 &+ Int(d)
+                } else {
+                    expOverflowed = true
                 }
                 p &+= 1
             }
-            exp10 += expNeg ? -parsedExp : parsedExp
+            let (combined, ov) = exp10.addingReportingOverflow(expNeg ? -parsedExp : parsedExp)
+            if ov { expOverflowed = true } else { exp10 = combined }
         }
 
-        if !truncated && sigDigits <= 15 && exp10 >= -22 && exp10 <= 22 {
-            let v = exp10 >= 0
-                ? Double(mantissa) * DirectJSONParser.powerOf10(exp10)
-                : Double(mantissa) / DirectJSONParser.powerOf10(-exp10)
-            return isNegative ? -v : v
-        }
-
-        if let fast = EiselLemire.parse(mantissa: mantissa, exp10: exp10, isNegative: isNegative, truncated: truncated) {
-            return fast
-        }
-
-        let text = String(
-            decoding: UnsafeBufferPointer(start: base.advanced(by: start), count: end &- start),
-            as: UTF8.self
+        return try JSONByteScanner.finalizeDouble(
+            bytes: base,
+            start: start,
+            end: end,
+            mantissa: mantissa,
+            sigDigits: sigDigits,
+            exp10: exp10,
+            isNegative: isNegative,
+            truncated: truncated,
+            expOverflowed: expOverflowed
         )
-        guard let value = Double(text), value.isFinite else {
-            throw DirectJSONError.invalidNumber(offset: start)
-        }
-        return value
     }
 
-    func decodeJSONValue(at index: Int) throws -> JSONValue {
+    mutating func decodeJSONValue(at index: Int) throws -> JSONValue {
         let entry = entries[index]
         switch entry.tag {
         case .null:
@@ -526,12 +617,24 @@ private final class JSONTape {
 
     // MARK: - Single-Pass Raw-Buffer Tape Builder
 
-    static func build(from buffer: UnsafeRawBufferPointer, maxDepth: Int) throws -> JSONTape {
-        guard !buffer.isEmpty, let rawBase = buffer.baseAddress else {
-            throw DirectJSONError.emptyInput
-        }
-        let bytes = rawBase.assumingMemoryBound(to: UInt8.self)
-        var builder = TapeBuilder(bytes: bytes, count: buffer.count, maxDepth: maxDepth)
+    @inline(__always)
+    static func build(
+        bytes: UnsafePointer<UInt8>,
+        byteCount: Int,
+        initialEntries: UnsafeMutablePointer<TapeEntry>,
+        initialCapacity: Int,
+        ownsInitialEntries: Bool,
+        inlineHints: UnsafeMutablePointer<Int>,
+        maxDepth: Int
+    ) throws -> JSONTape {
+        var builder = TapeBuilder(
+            bytes: bytes,
+            count: byteCount,
+            maxDepth: maxDepth,
+            entries: initialEntries,
+            entryCapacity: initialCapacity,
+            ownsEntries: ownsInitialEntries
+        )
         do {
             builder.skipWhitespace()
             guard builder.cursor < builder.count else {
@@ -543,14 +646,18 @@ private final class JSONTape {
                 throw DirectJSONError.trailingGarbage(offset: builder.cursor)
             }
         } catch {
-            free(builder.entries)
+            if builder.ownsEntries {
+                free(builder.entries)
+            }
             throw error
         }
         return JSONTape(
             base: bytes,
-            byteCount: buffer.count,
+            byteCount: byteCount,
             entries: builder.entries,
             entryCount: builder.entryCount,
+            ownsEntries: builder.ownsEntries,
+            inlineHints: inlineHints,
             maxDepth: maxDepth
         )
     }
@@ -564,17 +671,22 @@ private struct TapeBuilder {
     var entries: UnsafeMutablePointer<TapeEntry>
     var entryCount: Int = 0
     var entryCapacity: Int
+    var ownsEntries: Bool
 
-    init(bytes: UnsafePointer<UInt8>, count: Int, maxDepth: Int) {
+    init(
+        bytes: UnsafePointer<UInt8>,
+        count: Int,
+        maxDepth: Int,
+        entries: UnsafeMutablePointer<TapeEntry>,
+        entryCapacity: Int,
+        ownsEntries: Bool
+    ) {
         self.bytes = bytes
         self.count = count
         self.maxDepth = maxDepth
-        let initialCap = max(32, count / 6)
-        guard let raw = malloc(initialCap &* MemoryLayout<TapeEntry>.stride) else {
-            fatalError("TapeBuilder allocation failed")
-        }
-        self.entries = raw.assumingMemoryBound(to: TapeEntry.self)
-        self.entryCapacity = initialCap
+        self.entries = entries
+        self.entryCapacity = entryCapacity
+        self.ownsEntries = ownsEntries
     }
 
     @inline(__always)
@@ -586,12 +698,26 @@ private struct TapeBuilder {
         entryCount &+= 1
     }
 
+    @inline(never)
     mutating func grow() {
-        let newCap = entryCapacity &* 2
-        guard let raw = realloc(entries, newCap &* MemoryLayout<TapeEntry>.stride) else {
-            fatalError("TapeBuilder reallocation failed")
+        let newCap = JSONByteScanner.grownCapacity(current: entryCapacity, minCapacity: entryCapacity &+ 1, floor: 32)
+        let (byteSize, overflow) = newCap.multipliedReportingOverflow(by: MemoryLayout<TapeEntry>.stride)
+        guard !overflow else {
+            fatalError("TapeBuilder capacity overflow")
         }
-        entries = raw.assumingMemoryBound(to: TapeEntry.self)
+        if ownsEntries {
+            guard let raw = realloc(entries, byteSize) else {
+                fatalError("TapeBuilder reallocation failed")
+            }
+            entries = raw.assumingMemoryBound(to: TapeEntry.self)
+        } else {
+            guard let raw = malloc(byteSize) else {
+                fatalError("TapeBuilder allocation failed")
+            }
+            memcpy(raw, entries, entryCount &* MemoryLayout<TapeEntry>.stride)
+            entries = raw.assumingMemoryBound(to: TapeEntry.self)
+            ownsEntries = true
+        }
         entryCapacity = newCap
     }
 
@@ -752,19 +878,7 @@ private struct TapeBuilder {
 
     @inline(__always)
     mutating func skipPlainASCII8() {
-        while cursor &+ 8 <= count {
-            let word = UnsafeRawPointer(bytes.advanced(by: cursor)).loadUnaligned(as: UInt64.self)
-            let hasHigh = word & 0x8080_8080_8080_8080
-            let lowCtrl = (word &- 0x2020_2020_2020_2020) & ~word & 0x8080_8080_8080_8080
-            let xQuote = word ^ 0x2222_2222_2222_2222
-            let hasQuote = (xQuote &- 0x0101_0101_0101_0101) & ~xQuote & 0x8080_8080_8080_8080
-            let xSlash = word ^ 0x5C5C_5C5C_5C5C_5C5C
-            let hasSlash = (xSlash &- 0x0101_0101_0101_0101) & ~xSlash & 0x8080_8080_8080_8080
-            if (hasHigh | lowCtrl | hasQuote | hasSlash) != 0 {
-                return
-            }
-            cursor &+= 8
-        }
+        JSONByteScanner.skipPlainASCII8(bytes: bytes, count: count, cursor: &cursor)
     }
 
     mutating func scanString() throws {
@@ -793,7 +907,10 @@ private struct TapeBuilder {
                     throw DirectJSONError.unescapedControlCharacter(offset: cursor)
                 }
                 if b >= 0x80 {
-                    try validateUTF8Sequence()
+                    try validateUTF8Run()
+                    if cursor < count && bytes[cursor] == 0x22 {
+                        continue
+                    }
                     break
                 }
                 cursor &+= 1
@@ -803,131 +920,24 @@ private struct TapeBuilder {
     }
 
     mutating func validateEscape() throws {
-        let escStart = cursor
-        cursor &+= 1
-        guard cursor < count else { throw DirectJSONError.unexpectedEndOfInput }
-        let esc = bytes[cursor]
-        cursor &+= 1
-        switch esc {
-        case 0x22, 0x5C, 0x2F, 0x62, 0x66, 0x6E, 0x72, 0x74:
-            return
-        case 0x75:
-            let unit = try parseValidatedHex4()
-            if unit >= 0xD800 && unit <= 0xDBFF {
-                guard cursor &+ 6 <= count, bytes[cursor] == 0x5C, bytes[cursor &+ 1] == 0x75 else {
-                    throw DirectJSONError.invalidEscape(offset: escStart)
-                }
-                cursor &+= 2
-                let low = try parseValidatedHex4()
-                guard low >= 0xDC00 && low <= 0xDFFF else {
-                    throw DirectJSONError.invalidEscape(offset: escStart)
-                }
-            } else if unit >= 0xDC00 && unit <= 0xDFFF {
-                throw DirectJSONError.invalidEscape(offset: escStart)
-            }
-        default:
-            throw DirectJSONError.invalidEscape(offset: escStart)
-        }
+        try JSONByteScanner.validateEscape(bytes: bytes, count: count, cursor: &cursor)
     }
 
-    mutating func parseValidatedHex4() throws -> UInt16 {
-        guard cursor &+ 4 <= count else { throw DirectJSONError.invalidEscape(offset: cursor) }
-        var result: UInt16 = 0
-        for _ in 0..<4 {
-            let b = bytes[cursor]
-            let digit: UInt16
-            if b >= 0x30 && b <= 0x39 { digit = UInt16(b &- 0x30) }
-            else if b >= 0x41 && b <= 0x46 { digit = UInt16(b &- 0x41 &+ 10) }
-            else if b >= 0x61 && b <= 0x66 { digit = UInt16(b &- 0x61 &+ 10) }
-            else { throw DirectJSONError.invalidEscape(offset: cursor) }
-            result = (result &<< 4) | digit
-            cursor &+= 1
-        }
-        return result
-    }
-
-    mutating func validateUTF8Sequence() throws {
-        let first = bytes[cursor]
-        let length: Int
-        if first >= 0xC2 && first <= 0xDF { length = 2 }
-        else if first >= 0xE0 && first <= 0xEF { length = 3 }
-        else if first >= 0xF0 && first <= 0xF4 { length = 4 }
-        else { throw DirectJSONError.invalidUTF8 }
-        guard cursor &+ length <= count else { throw DirectJSONError.invalidUTF8 }
-        let second = bytes[cursor &+ 1]
-        if length == 2 {
-            guard second >= 0x80 && second <= 0xBF else { throw DirectJSONError.invalidUTF8 }
-        } else if length == 3 {
-            if first == 0xE0 { guard second >= 0xA0 && second <= 0xBF else { throw DirectJSONError.invalidUTF8 } }
-            else if first == 0xED { guard second >= 0x80 && second <= 0x9F else { throw DirectJSONError.invalidUTF8 } }
-            else { guard second >= 0x80 && second <= 0xBF else { throw DirectJSONError.invalidUTF8 } }
-            let third = bytes[cursor &+ 2]
-            guard third >= 0x80 && third <= 0xBF else { throw DirectJSONError.invalidUTF8 }
-        } else {
-            if first == 0xF0 { guard second >= 0x90 && second <= 0xBF else { throw DirectJSONError.invalidUTF8 } }
-            else if first == 0xF4 { guard second >= 0x80 && second <= 0x8F else { throw DirectJSONError.invalidUTF8 } }
-            else { guard second >= 0x80 && second <= 0xBF else { throw DirectJSONError.invalidUTF8 } }
-            let third = bytes[cursor &+ 2]
-            let fourth = bytes[cursor &+ 3]
-            guard third >= 0x80 && third <= 0xBF && fourth >= 0x80 && fourth <= 0xBF else {
-                throw DirectJSONError.invalidUTF8
-            }
-        }
-        cursor &+= length
+    mutating func validateUTF8Run() throws {
+        try JSONByteScanner.validateUTF8Run(bytes: bytes, count: count, cursor: &cursor)
     }
 
     mutating func scanNumber() throws {
         let start = cursor
-        var isFloat: UInt8 = 0
-        if bytes[cursor] == 0x2D {
-            cursor &+= 1
-            guard cursor < count else { throw DirectJSONError.invalidNumber(offset: start) }
-        }
-        let first = bytes[cursor]
-        if first == 0x30 {
-            cursor &+= 1
-            if cursor < count, bytes[cursor] >= 0x30, bytes[cursor] <= 0x39 {
-                throw DirectJSONError.invalidNumber(offset: start)
-            }
-        } else if first >= 0x31 && first <= 0x39 {
-            cursor &+= 1
-            while cursor < count, (bytes[cursor] &- 0x30) <= 9 {
-                cursor &+= 1
-            }
-        } else {
-            throw DirectJSONError.invalidNumber(offset: start)
-        }
-        if cursor < count, bytes[cursor] == 0x2E {
-            isFloat = 1
-            cursor &+= 1
-            guard cursor < count, (bytes[cursor] &- 0x30) <= 9 else {
-                throw DirectJSONError.invalidNumber(offset: start)
-            }
-            while cursor < count, (bytes[cursor] &- 0x30) <= 9 {
-                cursor &+= 1
-            }
-        }
-        if cursor < count, bytes[cursor] == 0x65 || bytes[cursor] == 0x45 {
-            isFloat = 1
-            cursor &+= 1
-            if cursor < count, bytes[cursor] == 0x2D || bytes[cursor] == 0x2B {
-                cursor &+= 1
-            }
-            guard cursor < count, (bytes[cursor] &- 0x30) <= 9 else {
-                throw DirectJSONError.invalidNumber(offset: start)
-            }
-            while cursor < count, (bytes[cursor] &- 0x30) <= 9 {
-                cursor &+= 1
-            }
-        }
-        append(TapeEntry(tag: .number, flags: isFloat, aux: 0, a: Int32(start), b: Int32(cursor &- start)))
+        let isFloat = try JSONByteScanner.scanNumber(bytes: bytes, count: count, cursor: &cursor)
+        append(TapeEntry(tag: .number, flags: isFloat ? 1 : 0, aux: 0, a: Int32(start), b: Int32(cursor &- start)))
     }
 }
 
 // MARK: - Decoder & Containers
 
 private struct PopTapeDecoder: Decoder {
-    unowned(unsafe) let tape: JSONTape
+    let tape: UnsafeMutablePointer<JSONTape>
     let index: Int
     let depth: Int
     let dateStrategy: PopJSONDecoder.DateDecodingStrategy
@@ -936,28 +946,29 @@ private struct PopTapeDecoder: Decoder {
     var userInfo: [CodingUserInfoKey: Any] { [:] }
 
     func container<Key: CodingKey>(keyedBy type: Key.Type) throws -> KeyedDecodingContainer<Key> {
-        let entry = tape.entries[index]
+        let entry = tape.pointee.entries[index]
         guard entry.tag == .object else {
             throw DecodingError.typeMismatch(
                 [String: Any].self,
                 .init(codingPath: codingPath, debugDescription: "Expected JSON object")
             )
         }
-        let hintDepth = depth < tape.hintsCapacity ? depth : (tape.hintsCapacity &- 1)
-        tape.hints[hintDepth] = index &+ 1
+        let hintPtr = tape.pointee.hintPointer(forDepth: depth)
+        hintPtr.pointee = index &+ 1
         return KeyedDecodingContainer(PopTapeKeyedDecodingContainer<Key>(
             tape: tape,
             objectIndex: index,
             endIndex: Int(entry.b),
             bloom: entry.aux,
-            depth: hintDepth,
+            depth: depth,
+            hintPtr: hintPtr,
             dateStrategy: dateStrategy,
             dataStrategy: dataStrategy
         ))
     }
 
     func unkeyedContainer() throws -> any UnkeyedDecodingContainer {
-        let entry = tape.entries[index]
+        let entry = tape.pointee.entries[index]
         guard entry.tag == .array else {
             throw DecodingError.typeMismatch(
                 [Any].self,
@@ -987,18 +998,21 @@ private struct PopTapeDecoder: Decoder {
 
     @inline(__always)
     func unbox<T: Decodable>(_ type: T.Type, at idx: Int) throws -> T {
-        let tag = tape.entries[idx].tag
+        let tag = tape.pointee.entries[idx].tag
         switch tag {
         case .object:
             if type == JSONValue.self {
-                return try tape.decodeJSONValue(at: idx) as! T
+                return try tape.pointee.decodeJSONValue(at: idx) as! T
             }
             if type == [String: JSONValue].self {
                 return try decodeJSONValueDictionary(at: idx) as! T
             }
+            if type == URL.self || type == Decimal.self {
+                try throwSpecialTypeMismatch(type, found: "object")
+            }
         case .array:
             if type == JSONValue.self {
-                return try tape.decodeJSONValue(at: idx) as! T
+                return try tape.pointee.decodeJSONValue(at: idx) as! T
             }
             if type == [JSONValue].self {
                 return try decodeJSONValueArray(at: idx) as! T
@@ -1015,74 +1029,46 @@ private struct PopTapeDecoder: Decoder {
             if type == [Int].self {
                 return try decodeIntArray(at: idx) as! T
             }
+            if type == Data.self, case .base64 = dataStrategy {
+                try throwSpecialTypeMismatch(Data.self, found: "array")
+            }
         case .string:
             if type == String.self {
-                return try tape.decodeString(at: idx) as! T
+                return try tape.pointee.decodeString(at: idx) as! T
             }
             if type == JSONValue.self {
-                return JSONValue.string(try tape.decodeString(at: idx)) as! T
+                return JSONValue.string(try tape.pointee.decodeString(at: idx)) as! T
             }
             if type == URL.self {
-                let str = try tape.decodeString(at: idx)
-                guard let url = URL(string: str) else {
-                    throw DecodingError.dataCorrupted(.init(codingPath: codingPath, debugDescription: "Invalid URL"))
-                }
-                return url as! T
+                return try decodeURL(at: idx) as! T
             }
             if type == Data.self, case .base64 = dataStrategy {
-                let str = try tape.decodeString(at: idx)
-                guard let data = Data(base64Encoded: str) else {
-                    throw DecodingError.dataCorrupted(.init(codingPath: codingPath, debugDescription: "Invalid base64"))
-                }
-                return data as! T
+                return try decodeBase64Data(at: idx) as! T
             }
             if type == Date.self, case .iso8601 = dateStrategy {
-                let str = try tape.decodeString(at: idx)
-                guard let date = try? Date.ISO8601FormatStyle().parse(str) else {
-                    throw DecodingError.dataCorrupted(.init(codingPath: codingPath, debugDescription: "Invalid ISO8601 date"))
-                }
-                return date as! T
+                return try decodeISO8601Date(at: idx) as! T
             }
         case .number:
             if type == Double.self {
-                return try tape.decodeDouble(at: idx) as! T
+                return try tape.pointee.decodeDouble(at: idx) as! T
             }
             if type == Int.self {
-                let v = try tape.decodeInt64(at: idx)
-                guard let exact = Int(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "Int") }
-                return exact as! T
+                return try tape.pointee.decodeSigned(Int.self, at: idx) as! T
             }
             if type == Int64.self {
-                return try tape.decodeInt64(at: idx) as! T
+                return try tape.pointee.decodeInt64(at: idx) as! T
             }
             if type == Float.self {
-                return Float(try tape.decodeDouble(at: idx)) as! T
+                return try tape.pointee.decodeFloat(at: idx) as! T
             }
             if type == JSONValue.self {
-                return JSONValue.number(try tape.decodeDouble(at: idx)) as! T
+                return JSONValue.number(try tape.pointee.decodeDouble(at: idx)) as! T
             }
             if type == Date.self {
-                switch dateStrategy {
-                case .deferredToDate:
-                    return Date(timeIntervalSinceReferenceDate: try tape.decodeDouble(at: idx)) as! T
-                case .secondsSince1970:
-                    return Date(timeIntervalSince1970: try tape.decodeDouble(at: idx)) as! T
-                case .millisecondsSince1970:
-                    return Date(timeIntervalSince1970: try tape.decodeDouble(at: idx) / 1000.0) as! T
-                case .iso8601:
-                    throw DirectJSONError.typeMismatch(expected: "ISO8601 Date string")
-                }
+                return try decodeNumericDate(at: idx) as! T
             }
             if type == Decimal.self {
-                let entry = tape.entries[idx]
-                let str = String(
-                    decoding: UnsafeBufferPointer(start: tape.base.advanced(by: Int(entry.a)), count: Int(entry.b)),
-                    as: UTF8.self
-                )
-                guard let dec = Decimal(string: str, locale: Locale(identifier: "en_US_POSIX")) else {
-                    throw DirectJSONError.typeMismatch(expected: "Decimal")
-                }
-                return dec as! T
+                return try decodeDecimal(at: idx) as! T
             }
         case .boolTrue:
             if type == Bool.self { return true as! T }
@@ -1094,6 +1080,9 @@ private struct PopTapeDecoder: Decoder {
             if type == JSONValue.self { return JSONValue.null as! T }
         }
 
+        if idx == index {
+            return try T(from: self)
+        }
         let child = PopTapeDecoder(
             tape: tape,
             index: idx,
@@ -1104,109 +1093,176 @@ private struct PopTapeDecoder: Decoder {
         return try T(from: child)
     }
 
+    @inline(never)
+    private func throwSpecialTypeMismatch(_ type: Any.Type, found: StaticString) throws -> Never {
+        throw DecodingError.typeMismatch(
+            type,
+            .init(codingPath: codingPath, debugDescription: "Expected scalar value for \(type), found \(found)")
+        )
+    }
+
+    @inline(never)
+    private func decodeURL(at idx: Int) throws -> URL {
+        let str = try tape.pointee.decodeString(at: idx)
+        guard let url = URL(string: str) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: codingPath, debugDescription: "Invalid URL"))
+        }
+        return url
+    }
+
+    @inline(never)
+    private func decodeBase64Data(at idx: Int) throws -> Data {
+        let str = try tape.pointee.decodeString(at: idx)
+        guard let data = Data(base64Encoded: str) else {
+            throw DecodingError.dataCorrupted(.init(codingPath: codingPath, debugDescription: "Invalid base64"))
+        }
+        return data
+    }
+
+    @inline(never)
+    private func decodeISO8601Date(at idx: Int) throws -> Date {
+        let str = try tape.pointee.decodeString(at: idx)
+        if let date = try? Date.ISO8601FormatStyle().parse(str) {
+            return date
+        }
+        if let date = try? Date.ISO8601FormatStyle(includingFractionalSeconds: true).parse(str) {
+            return date
+        }
+        throw DecodingError.dataCorrupted(.init(codingPath: codingPath, debugDescription: "Invalid ISO8601 date"))
+    }
+
+    @inline(never)
+    private func decodeNumericDate(at idx: Int) throws -> Date {
+        switch dateStrategy {
+        case .deferredToDate:
+            return Date(timeIntervalSinceReferenceDate: try tape.pointee.decodeDouble(at: idx))
+        case .secondsSince1970:
+            return Date(timeIntervalSince1970: try tape.pointee.decodeDouble(at: idx))
+        case .millisecondsSince1970:
+            return Date(timeIntervalSince1970: try tape.pointee.decodeDouble(at: idx) / 1000.0)
+        case .iso8601:
+            throw DirectJSONError.typeMismatch(expected: "ISO8601 Date string")
+        }
+    }
+
+    @inline(never)
+    private func decodeDecimal(at idx: Int) throws -> Decimal {
+        let entry = tape.pointee.entries[idx]
+        let str = String(
+            decoding: UnsafeBufferPointer(start: tape.pointee.base.advanced(by: Int(entry.a)), count: Int(entry.b)),
+            as: UTF8.self
+        )
+        guard let dec = Decimal(string: str, locale: Locale(identifier: "en_US_POSIX")) else {
+            throw DirectJSONError.typeMismatch(expected: "Decimal")
+        }
+        return dec
+    }
+
     private func decodeDoubleArray(at idx: Int) throws -> [Double] {
-        let entry = tape.entries[idx]
+        let entry = tape.pointee.entries[idx]
         var out: [Double] = []
         out.reserveCapacity(Int(entry.a))
         var cur = idx &+ 1
         let end = Int(entry.b)
         while cur < end {
-            out.append(try tape.decodeDouble(at: cur))
-            cur = tape.nextIndex(after: cur)
+            out.append(try tape.pointee.decodeDouble(at: cur))
+            cur = tape.pointee.nextIndex(after: cur)
         }
         return out
     }
 
     private func decodeDoubleMatrix(at idx: Int) throws -> [[Double]] {
-        let entry = tape.entries[idx]
+        let entry = tape.pointee.entries[idx]
         var out: [[Double]] = []
         out.reserveCapacity(Int(entry.a))
         var cur = idx &+ 1
         let end = Int(entry.b)
         while cur < end {
-            guard tape.entries[cur].tag == .array else {
+            guard tape.pointee.entries[cur].tag == .array else {
                 throw DirectJSONError.typeMismatch(expected: "[Double]")
             }
             out.append(try decodeDoubleArray(at: cur))
-            cur = tape.nextIndex(after: cur)
+            cur = tape.pointee.nextIndex(after: cur)
         }
         return out
     }
 
     private func decodeStringArray(at idx: Int) throws -> [String] {
-        let entry = tape.entries[idx]
+        let entry = tape.pointee.entries[idx]
         var out: [String] = []
         out.reserveCapacity(Int(entry.a))
         var cur = idx &+ 1
         let end = Int(entry.b)
         while cur < end {
-            out.append(try tape.decodeString(at: cur))
-            cur = tape.nextIndex(after: cur)
+            out.append(try tape.pointee.decodeString(at: cur))
+            cur = tape.pointee.nextIndex(after: cur)
         }
         return out
     }
 
     private func decodeIntArray(at idx: Int) throws -> [Int] {
-        let entry = tape.entries[idx]
+        let entry = tape.pointee.entries[idx]
         var out: [Int] = []
         out.reserveCapacity(Int(entry.a))
         var cur = idx &+ 1
         let end = Int(entry.b)
         while cur < end {
-            let v = try tape.decodeInt64(at: cur)
+            let v = try tape.pointee.decodeInt64(at: cur)
             guard let exact = Int(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "Int") }
             out.append(exact)
-            cur = tape.nextIndex(after: cur)
+            cur = tape.pointee.nextIndex(after: cur)
         }
         return out
     }
 
     private func decodeJSONValueArray(at idx: Int) throws -> [JSONValue] {
-        let entry = tape.entries[idx]
+        let entry = tape.pointee.entries[idx]
         var out: [JSONValue] = []
         out.reserveCapacity(Int(entry.a))
         var cur = idx &+ 1
         let end = Int(entry.b)
         while cur < end {
-            out.append(try tape.decodeJSONValue(at: cur))
-            cur = tape.nextIndex(after: cur)
+            out.append(try tape.pointee.decodeJSONValue(at: cur))
+            cur = tape.pointee.nextIndex(after: cur)
         }
         return out
     }
 
     private func decodeJSONValueDictionary(at idx: Int) throws -> [String: JSONValue] {
-        let entry = tape.entries[idx]
+        let entry = tape.pointee.entries[idx]
         var out: [String: JSONValue] = Dictionary(minimumCapacity: Int(entry.a))
         var cur = idx &+ 1
         let end = Int(entry.b)
         while cur < end {
-            let k = try tape.decodeString(at: cur)
+            let k = try tape.pointee.decodeString(at: cur)
             let vIdx = cur &+ 1
-            out[k] = try tape.decodeJSONValue(at: vIdx)
-            cur = tape.nextIndex(after: vIdx)
+            out[k] = try tape.pointee.decodeJSONValue(at: vIdx)
+            cur = tape.pointee.nextIndex(after: vIdx)
         }
         return out
     }
 }
 
 private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingContainerProtocol {
-    unowned(unsafe) let tape: JSONTape
+    let tape: UnsafeMutablePointer<JSONTape>
     let objectIndex: Int
     let endIndex: Int
     let bloom: UInt16
     let depth: Int
+    let hintPtr: UnsafeMutablePointer<Int>
     let dateStrategy: PopJSONDecoder.DateDecodingStrategy
     let dataStrategy: PopJSONDecoder.DataDecodingStrategy
     var codingPath: [any CodingKey] { [] }
 
     var allKeys: [Key] {
         var keys: [Key] = []
+        keys.reserveCapacity(Int(tape.pointee.entries[objectIndex].a))
         var cur = objectIndex &+ 1
         while cur < endIndex {
-            if let name = try? tape.decodeString(at: cur), let k = Key(stringValue: name) {
+            if let name = try? tape.pointee.decodeString(at: cur), let k = Key(stringValue: name) {
                 keys.append(k)
             }
-            cur = tape.nextIndex(after: cur &+ 1)
+            cur = tape.pointee.nextIndex(after: cur &+ 1)
         }
         return keys
     }
@@ -1228,27 +1284,27 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
             let aux = len > 0 ? (UInt16(first) | (UInt16(last) &<< 8)) : 0
             let utf8Base = utf8.baseAddress
 
-            let saved = tape.hints[depth]
+            let saved = hintPtr.pointee
             let start = (saved >= firstKeyIdx && saved < endIndex) ? saved : firstKeyIdx
             var cur = start
             while cur < endIndex {
                 let valIdx = cur &+ 1
-                if tape.keyEquals(at: cur, utf8Base: utf8Base, length: len, length32: len32, aux: aux) {
-                    let next = tape.nextIndex(after: valIdx)
-                    tape.hints[depth] = next < endIndex ? next : firstKeyIdx
+                if tape.pointee.keyEquals(at: cur, utf8Base: utf8Base, length: len, length32: len32, aux: aux) {
+                    let next = tape.pointee.nextIndex(after: valIdx)
+                    hintPtr.pointee = next < endIndex ? next : firstKeyIdx
                     return valIdx
                 }
-                cur = tape.nextIndex(after: valIdx)
+                cur = tape.pointee.nextIndex(after: valIdx)
             }
             cur = firstKeyIdx
             while cur < start {
                 let valIdx = cur &+ 1
-                if tape.keyEquals(at: cur, utf8Base: utf8Base, length: len, length32: len32, aux: aux) {
-                    let next = tape.nextIndex(after: valIdx)
-                    tape.hints[depth] = next < endIndex ? next : firstKeyIdx
+                if tape.pointee.keyEquals(at: cur, utf8Base: utf8Base, length: len, length32: len32, aux: aux) {
+                    let next = tape.pointee.nextIndex(after: valIdx)
+                    hintPtr.pointee = next < endIndex ? next : firstKeyIdx
                     return valIdx
                 }
-                cur = tape.nextIndex(after: valIdx)
+                cur = tape.pointee.nextIndex(after: valIdx)
             }
             return nil
         }
@@ -1271,86 +1327,39 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
 
     func decodeNil(forKey key: Key) throws -> Bool {
         guard let idx = findValueIndex(forKey: key.stringValue) else { return true }
-        return tape.entries[idx].tag == .null
+        return tape.pointee.entries[idx].tag == .null
     }
 
     func decode(_ type: Bool.Type, forKey key: Key) throws -> Bool {
         let idx = try requireValueIndex(forKey: key)
-        let tag = tape.entries[idx].tag
+        let tag = tape.pointee.entries[idx].tag
         if tag == .boolTrue { return true }
         if tag == .boolFalse { return false }
         throw DecodingError.typeMismatch(Bool.self, .init(codingPath: [key], debugDescription: "Expected Bool"))
     }
 
     func decode(_ type: String.Type, forKey key: Key) throws -> String {
-        try tape.decodeString(at: try requireValueIndex(forKey: key))
+        try tape.pointee.decodeString(at: try requireValueIndex(forKey: key))
     }
 
     func decode(_ type: Double.Type, forKey key: Key) throws -> Double {
-        try tape.decodeDouble(at: try requireValueIndex(forKey: key))
+        try tape.pointee.decodeDouble(at: try requireValueIndex(forKey: key))
     }
 
     func decode(_ type: Float.Type, forKey key: Key) throws -> Float {
-        Float(try tape.decodeDouble(at: try requireValueIndex(forKey: key)))
+        try tape.pointee.decodeFloat(at: try requireValueIndex(forKey: key))
     }
 
-    func decode(_ type: Int.Type, forKey key: Key) throws -> Int {
-        let v = try tape.decodeInt64(at: try requireValueIndex(forKey: key))
-        guard let exact = Int(exactly: v) else {
-            throw DecodingError.typeMismatch(Int.self, .init(codingPath: [key], debugDescription: "Int overflow"))
-        }
-        return exact
-    }
-
-    func decode(_ type: Int8.Type, forKey key: Key) throws -> Int8 {
-        let v = try tape.decodeInt64(at: try requireValueIndex(forKey: key))
-        guard let exact = Int8(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "Int8") }
-        return exact
-    }
-
-    func decode(_ type: Int16.Type, forKey key: Key) throws -> Int16 {
-        let v = try tape.decodeInt64(at: try requireValueIndex(forKey: key))
-        guard let exact = Int16(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "Int16") }
-        return exact
-    }
-
-    func decode(_ type: Int32.Type, forKey key: Key) throws -> Int32 {
-        let v = try tape.decodeInt64(at: try requireValueIndex(forKey: key))
-        guard let exact = Int32(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "Int32") }
-        return exact
-    }
-
-    func decode(_ type: Int64.Type, forKey key: Key) throws -> Int64 {
-        try tape.decodeInt64(at: try requireValueIndex(forKey: key))
-    }
-
-    func decode(_ type: UInt.Type, forKey key: Key) throws -> UInt {
-        let v = try tape.decodeUInt64(at: try requireValueIndex(forKey: key))
-        guard let exact = UInt(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "UInt") }
-        return exact
-    }
-
-    func decode(_ type: UInt8.Type, forKey key: Key) throws -> UInt8 {
-        let v = try tape.decodeUInt64(at: try requireValueIndex(forKey: key))
-        guard let exact = UInt8(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "UInt8") }
-        return exact
-    }
-
-    func decode(_ type: UInt16.Type, forKey key: Key) throws -> UInt16 {
-        let v = try tape.decodeUInt64(at: try requireValueIndex(forKey: key))
-        guard let exact = UInt16(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "UInt16") }
-        return exact
-    }
-
-    func decode(_ type: UInt32.Type, forKey key: Key) throws -> UInt32 {
-        let v = try tape.decodeUInt64(at: try requireValueIndex(forKey: key))
-        guard let exact = UInt32(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "UInt32") }
-        return exact
-    }
-
-    func decode(_ type: UInt64.Type, forKey key: Key) throws -> UInt64 {
-        try tape.decodeUInt64(at: try requireValueIndex(forKey: key))
-    }
+    func decode(_ type: Int.Type, forKey key: Key) throws -> Int { try tape.pointee.decodeSigned(Int.self, at: try requireValueIndex(forKey: key)) }
+    func decode(_ type: Int8.Type, forKey key: Key) throws -> Int8 { try tape.pointee.decodeSigned(Int8.self, at: try requireValueIndex(forKey: key)) }
+    func decode(_ type: Int16.Type, forKey key: Key) throws -> Int16 { try tape.pointee.decodeSigned(Int16.self, at: try requireValueIndex(forKey: key)) }
+    func decode(_ type: Int32.Type, forKey key: Key) throws -> Int32 { try tape.pointee.decodeSigned(Int32.self, at: try requireValueIndex(forKey: key)) }
+    func decode(_ type: Int64.Type, forKey key: Key) throws -> Int64 { try tape.pointee.decodeInt64(at: try requireValueIndex(forKey: key)) }
+    func decode(_ type: UInt.Type, forKey key: Key) throws -> UInt { try tape.pointee.decodeUnsigned(UInt.self, at: try requireValueIndex(forKey: key)) }
+    func decode(_ type: UInt8.Type, forKey key: Key) throws -> UInt8 { try tape.pointee.decodeUnsigned(UInt8.self, at: try requireValueIndex(forKey: key)) }
+    func decode(_ type: UInt16.Type, forKey key: Key) throws -> UInt16 { try tape.pointee.decodeUnsigned(UInt16.self, at: try requireValueIndex(forKey: key)) }
+    func decode(_ type: UInt32.Type, forKey key: Key) throws -> UInt32 { try tape.pointee.decodeUnsigned(UInt32.self, at: try requireValueIndex(forKey: key)) }
+    func decode(_ type: UInt64.Type, forKey key: Key) throws -> UInt64 { try tape.pointee.decodeUInt64(at: try requireValueIndex(forKey: key)) }
 
     func decode<T: Decodable>(_ type: T.Type, forKey key: Key) throws -> T {
         let idx = try requireValueIndex(forKey: key)
@@ -1364,99 +1373,49 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
         return try decoder.unbox(type, at: idx)
     }
 
+    @inline(__always)
+    private func presentValueIndex(forKey key: Key) -> Int? {
+        guard let idx = findValueIndex(forKey: key.stringValue), tape.pointee.entries[idx].tag != .null else { return nil }
+        return idx
+    }
+
     // Complete set of single-lookup decodeIfPresent overloads.
     func decodeIfPresent(_ type: String.Type, forKey key: Key) throws -> String? {
-        guard let idx = findValueIndex(forKey: key.stringValue), tape.entries[idx].tag != .null else { return nil }
-        return try tape.decodeString(at: idx)
+        guard let idx = presentValueIndex(forKey: key) else { return nil }
+        return try tape.pointee.decodeString(at: idx)
     }
 
     func decodeIfPresent(_ type: Bool.Type, forKey key: Key) throws -> Bool? {
-        guard let idx = findValueIndex(forKey: key.stringValue) else { return nil }
-        let tag = tape.entries[idx].tag
-        if tag == .null { return nil }
+        guard let idx = presentValueIndex(forKey: key) else { return nil }
+        let tag = tape.pointee.entries[idx].tag
         if tag == .boolTrue { return true }
         if tag == .boolFalse { return false }
         throw DirectJSONError.typeMismatch(expected: "Bool")
     }
 
     func decodeIfPresent(_ type: Double.Type, forKey key: Key) throws -> Double? {
-        guard let idx = findValueIndex(forKey: key.stringValue), tape.entries[idx].tag != .null else { return nil }
-        return try tape.decodeDouble(at: idx)
+        guard let idx = presentValueIndex(forKey: key) else { return nil }
+        return try tape.pointee.decodeDouble(at: idx)
     }
 
     func decodeIfPresent(_ type: Float.Type, forKey key: Key) throws -> Float? {
-        guard let idx = findValueIndex(forKey: key.stringValue), tape.entries[idx].tag != .null else { return nil }
-        return Float(try tape.decodeDouble(at: idx))
+        guard let idx = presentValueIndex(forKey: key) else { return nil }
+        return try tape.pointee.decodeFloat(at: idx)
     }
 
-    func decodeIfPresent(_ type: Int.Type, forKey key: Key) throws -> Int? {
-        guard let idx = findValueIndex(forKey: key.stringValue), tape.entries[idx].tag != .null else { return nil }
-        let v = try tape.decodeInt64(at: idx)
-        guard let exact = Int(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "Int") }
-        return exact
-    }
-
-    func decodeIfPresent(_ type: Int8.Type, forKey key: Key) throws -> Int8? {
-        guard let idx = findValueIndex(forKey: key.stringValue), tape.entries[idx].tag != .null else { return nil }
-        let v = try tape.decodeInt64(at: idx)
-        guard let exact = Int8(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "Int8") }
-        return exact
-    }
-
-    func decodeIfPresent(_ type: Int16.Type, forKey key: Key) throws -> Int16? {
-        guard let idx = findValueIndex(forKey: key.stringValue), tape.entries[idx].tag != .null else { return nil }
-        let v = try tape.decodeInt64(at: idx)
-        guard let exact = Int16(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "Int16") }
-        return exact
-    }
-
-    func decodeIfPresent(_ type: Int32.Type, forKey key: Key) throws -> Int32? {
-        guard let idx = findValueIndex(forKey: key.stringValue), tape.entries[idx].tag != .null else { return nil }
-        let v = try tape.decodeInt64(at: idx)
-        guard let exact = Int32(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "Int32") }
-        return exact
-    }
-
-    func decodeIfPresent(_ type: Int64.Type, forKey key: Key) throws -> Int64? {
-        guard let idx = findValueIndex(forKey: key.stringValue), tape.entries[idx].tag != .null else { return nil }
-        return try tape.decodeInt64(at: idx)
-    }
-
-    func decodeIfPresent(_ type: UInt.Type, forKey key: Key) throws -> UInt? {
-        guard let idx = findValueIndex(forKey: key.stringValue), tape.entries[idx].tag != .null else { return nil }
-        let v = try tape.decodeUInt64(at: idx)
-        guard let exact = UInt(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "UInt") }
-        return exact
-    }
-
-    func decodeIfPresent(_ type: UInt8.Type, forKey key: Key) throws -> UInt8? {
-        guard let idx = findValueIndex(forKey: key.stringValue), tape.entries[idx].tag != .null else { return nil }
-        let v = try tape.decodeUInt64(at: idx)
-        guard let exact = UInt8(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "UInt8") }
-        return exact
-    }
-
-    func decodeIfPresent(_ type: UInt16.Type, forKey key: Key) throws -> UInt16? {
-        guard let idx = findValueIndex(forKey: key.stringValue), tape.entries[idx].tag != .null else { return nil }
-        let v = try tape.decodeUInt64(at: idx)
-        guard let exact = UInt16(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "UInt16") }
-        return exact
-    }
-
-    func decodeIfPresent(_ type: UInt32.Type, forKey key: Key) throws -> UInt32? {
-        guard let idx = findValueIndex(forKey: key.stringValue), tape.entries[idx].tag != .null else { return nil }
-        let v = try tape.decodeUInt64(at: idx)
-        guard let exact = UInt32(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "UInt32") }
-        return exact
-    }
-
-    func decodeIfPresent(_ type: UInt64.Type, forKey key: Key) throws -> UInt64? {
-        guard let idx = findValueIndex(forKey: key.stringValue), tape.entries[idx].tag != .null else { return nil }
-        return try tape.decodeUInt64(at: idx)
-    }
+    func decodeIfPresent(_ type: Int.Type, forKey key: Key) throws -> Int? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeSigned(Int.self, at: idx) }
+    func decodeIfPresent(_ type: Int8.Type, forKey key: Key) throws -> Int8? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeSigned(Int8.self, at: idx) }
+    func decodeIfPresent(_ type: Int16.Type, forKey key: Key) throws -> Int16? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeSigned(Int16.self, at: idx) }
+    func decodeIfPresent(_ type: Int32.Type, forKey key: Key) throws -> Int32? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeSigned(Int32.self, at: idx) }
+    func decodeIfPresent(_ type: Int64.Type, forKey key: Key) throws -> Int64? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeInt64(at: idx) }
+    func decodeIfPresent(_ type: UInt.Type, forKey key: Key) throws -> UInt? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeUnsigned(UInt.self, at: idx) }
+    func decodeIfPresent(_ type: UInt8.Type, forKey key: Key) throws -> UInt8? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeUnsigned(UInt8.self, at: idx) }
+    func decodeIfPresent(_ type: UInt16.Type, forKey key: Key) throws -> UInt16? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeUnsigned(UInt16.self, at: idx) }
+    func decodeIfPresent(_ type: UInt32.Type, forKey key: Key) throws -> UInt32? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeUnsigned(UInt32.self, at: idx) }
+    func decodeIfPresent(_ type: UInt64.Type, forKey key: Key) throws -> UInt64? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeUInt64(at: idx) }
 
     func decodeIfPresent<T: Decodable>(_ type: T.Type, forKey key: Key) throws -> T? {
-        guard let idx = findValueIndex(forKey: key.stringValue), tape.entries[idx].tag != .null else { return nil }
+        guard let idx = presentValueIndex(forKey: key) else { return nil }
         let decoder = PopTapeDecoder(
             tape: tape,
             index: idx,
@@ -1518,7 +1477,7 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
 }
 
 private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
-    unowned(unsafe) let tape: JSONTape
+    let tape: UnsafeMutablePointer<JSONTape>
     let arrayIndex: Int
     let count: Int?
     let endIndex: Int
@@ -1530,7 +1489,7 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
     var tapeCursor: Int
 
     init(
-        tape: JSONTape,
+        tape: UnsafeMutablePointer<JSONTape>,
         arrayIndex: Int,
         count: Int,
         endIndex: Int,
@@ -1559,14 +1518,19 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
             )
         }
         let idx = tapeCursor
-        tapeCursor = tape.nextIndex(after: idx)
+        tapeCursor = tape.pointee.nextIndex(after: idx)
         currentIndex &+= 1
         return idx
     }
 
     mutating func decodeNil() throws -> Bool {
-        guard tapeCursor < endIndex else { return false }
-        if tape.entries[tapeCursor].tag == .null {
+        guard tapeCursor < endIndex else {
+            throw DecodingError.valueNotFound(
+                Any.self,
+                .init(codingPath: codingPath, debugDescription: "Unkeyed container is at end")
+            )
+        }
+        if tape.pointee.entries[tapeCursor].tag == .null {
             tapeCursor &+= 1
             currentIndex &+= 1
             return true
@@ -1576,79 +1540,34 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
 
     mutating func decode(_ type: Bool.Type) throws -> Bool {
         let idx = try nextValueIndex()
-        let tag = tape.entries[idx].tag
+        let tag = tape.pointee.entries[idx].tag
         if tag == .boolTrue { return true }
         if tag == .boolFalse { return false }
         throw DirectJSONError.typeMismatch(expected: "Bool")
     }
 
     mutating func decode(_ type: String.Type) throws -> String {
-        try tape.decodeString(at: try nextValueIndex())
+        try tape.pointee.decodeString(at: try nextValueIndex())
     }
 
     mutating func decode(_ type: Double.Type) throws -> Double {
-        try tape.decodeDouble(at: try nextValueIndex())
+        try tape.pointee.decodeDouble(at: try nextValueIndex())
     }
 
     mutating func decode(_ type: Float.Type) throws -> Float {
-        Float(try tape.decodeDouble(at: try nextValueIndex()))
+        try tape.pointee.decodeFloat(at: try nextValueIndex())
     }
 
-    mutating func decode(_ type: Int.Type) throws -> Int {
-        let v = try tape.decodeInt64(at: try nextValueIndex())
-        guard let exact = Int(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "Int") }
-        return exact
-    }
-
-    mutating func decode(_ type: Int8.Type) throws -> Int8 {
-        let v = try tape.decodeInt64(at: try nextValueIndex())
-        guard let exact = Int8(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "Int8") }
-        return exact
-    }
-
-    mutating func decode(_ type: Int16.Type) throws -> Int16 {
-        let v = try tape.decodeInt64(at: try nextValueIndex())
-        guard let exact = Int16(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "Int16") }
-        return exact
-    }
-
-    mutating func decode(_ type: Int32.Type) throws -> Int32 {
-        let v = try tape.decodeInt64(at: try nextValueIndex())
-        guard let exact = Int32(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "Int32") }
-        return exact
-    }
-
-    mutating func decode(_ type: Int64.Type) throws -> Int64 {
-        try tape.decodeInt64(at: try nextValueIndex())
-    }
-
-    mutating func decode(_ type: UInt.Type) throws -> UInt {
-        let v = try tape.decodeUInt64(at: try nextValueIndex())
-        guard let exact = UInt(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "UInt") }
-        return exact
-    }
-
-    mutating func decode(_ type: UInt8.Type) throws -> UInt8 {
-        let v = try tape.decodeUInt64(at: try nextValueIndex())
-        guard let exact = UInt8(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "UInt8") }
-        return exact
-    }
-
-    mutating func decode(_ type: UInt16.Type) throws -> UInt16 {
-        let v = try tape.decodeUInt64(at: try nextValueIndex())
-        guard let exact = UInt16(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "UInt16") }
-        return exact
-    }
-
-    mutating func decode(_ type: UInt32.Type) throws -> UInt32 {
-        let v = try tape.decodeUInt64(at: try nextValueIndex())
-        guard let exact = UInt32(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "UInt32") }
-        return exact
-    }
-
-    mutating func decode(_ type: UInt64.Type) throws -> UInt64 {
-        try tape.decodeUInt64(at: try nextValueIndex())
-    }
+    mutating func decode(_ type: Int.Type) throws -> Int { try tape.pointee.decodeSigned(Int.self, at: try nextValueIndex()) }
+    mutating func decode(_ type: Int8.Type) throws -> Int8 { try tape.pointee.decodeSigned(Int8.self, at: try nextValueIndex()) }
+    mutating func decode(_ type: Int16.Type) throws -> Int16 { try tape.pointee.decodeSigned(Int16.self, at: try nextValueIndex()) }
+    mutating func decode(_ type: Int32.Type) throws -> Int32 { try tape.pointee.decodeSigned(Int32.self, at: try nextValueIndex()) }
+    mutating func decode(_ type: Int64.Type) throws -> Int64 { try tape.pointee.decodeInt64(at: try nextValueIndex()) }
+    mutating func decode(_ type: UInt.Type) throws -> UInt { try tape.pointee.decodeUnsigned(UInt.self, at: try nextValueIndex()) }
+    mutating func decode(_ type: UInt8.Type) throws -> UInt8 { try tape.pointee.decodeUnsigned(UInt8.self, at: try nextValueIndex()) }
+    mutating func decode(_ type: UInt16.Type) throws -> UInt16 { try tape.pointee.decodeUnsigned(UInt16.self, at: try nextValueIndex()) }
+    mutating func decode(_ type: UInt32.Type) throws -> UInt32 { try tape.pointee.decodeUnsigned(UInt32.self, at: try nextValueIndex()) }
+    mutating func decode(_ type: UInt64.Type) throws -> UInt64 { try tape.pointee.decodeUInt64(at: try nextValueIndex()) }
 
     mutating func decode<T: Decodable>(_ type: T.Type) throws -> T {
         let idx = try nextValueIndex()
@@ -1701,77 +1620,36 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
 }
 
 private struct PopTapeSingleValueDecodingContainer: SingleValueDecodingContainer {
-    unowned(unsafe) let tape: JSONTape
+    let tape: UnsafeMutablePointer<JSONTape>
     let index: Int
     let depth: Int
     let dateStrategy: PopJSONDecoder.DateDecodingStrategy
     let dataStrategy: PopJSONDecoder.DataDecodingStrategy
     var codingPath: [any CodingKey] { [] }
 
-    func decodeNil() -> Bool { tape.entries[index].tag == .null }
+    func decodeNil() -> Bool { tape.pointee.entries[index].tag == .null }
 
     func decode(_ type: Bool.Type) throws -> Bool {
-        let tag = tape.entries[index].tag
+        let tag = tape.pointee.entries[index].tag
         if tag == .boolTrue { return true }
         if tag == .boolFalse { return false }
         throw DirectJSONError.typeMismatch(expected: "Bool")
     }
 
-    func decode(_ type: String.Type) throws -> String { try tape.decodeString(at: index) }
-    func decode(_ type: Double.Type) throws -> Double { try tape.decodeDouble(at: index) }
-    func decode(_ type: Float.Type) throws -> Float { Float(try tape.decodeDouble(at: index)) }
+    func decode(_ type: String.Type) throws -> String { try tape.pointee.decodeString(at: index) }
+    func decode(_ type: Double.Type) throws -> Double { try tape.pointee.decodeDouble(at: index) }
+    func decode(_ type: Float.Type) throws -> Float { try tape.pointee.decodeFloat(at: index) }
 
-    func decode(_ type: Int.Type) throws -> Int {
-        let v = try tape.decodeInt64(at: index)
-        guard let exact = Int(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "Int") }
-        return exact
-    }
-
-    func decode(_ type: Int8.Type) throws -> Int8 {
-        let v = try tape.decodeInt64(at: index)
-        guard let exact = Int8(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "Int8") }
-        return exact
-    }
-
-    func decode(_ type: Int16.Type) throws -> Int16 {
-        let v = try tape.decodeInt64(at: index)
-        guard let exact = Int16(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "Int16") }
-        return exact
-    }
-
-    func decode(_ type: Int32.Type) throws -> Int32 {
-        let v = try tape.decodeInt64(at: index)
-        guard let exact = Int32(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "Int32") }
-        return exact
-    }
-
-    func decode(_ type: Int64.Type) throws -> Int64 { try tape.decodeInt64(at: index) }
-
-    func decode(_ type: UInt.Type) throws -> UInt {
-        let v = try tape.decodeUInt64(at: index)
-        guard let exact = UInt(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "UInt") }
-        return exact
-    }
-
-    func decode(_ type: UInt8.Type) throws -> UInt8 {
-        let v = try tape.decodeUInt64(at: index)
-        guard let exact = UInt8(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "UInt8") }
-        return exact
-    }
-
-    func decode(_ type: UInt16.Type) throws -> UInt16 {
-        let v = try tape.decodeUInt64(at: index)
-        guard let exact = UInt16(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "UInt16") }
-        return exact
-    }
-
-    func decode(_ type: UInt32.Type) throws -> UInt32 {
-        let v = try tape.decodeUInt64(at: index)
-        guard let exact = UInt32(exactly: v) else { throw DirectJSONError.typeMismatch(expected: "UInt32") }
-        return exact
-    }
-
-    func decode(_ type: UInt64.Type) throws -> UInt64 { try tape.decodeUInt64(at: index) }
+    func decode(_ type: Int.Type) throws -> Int { try tape.pointee.decodeSigned(Int.self, at: index) }
+    func decode(_ type: Int8.Type) throws -> Int8 { try tape.pointee.decodeSigned(Int8.self, at: index) }
+    func decode(_ type: Int16.Type) throws -> Int16 { try tape.pointee.decodeSigned(Int16.self, at: index) }
+    func decode(_ type: Int32.Type) throws -> Int32 { try tape.pointee.decodeSigned(Int32.self, at: index) }
+    func decode(_ type: Int64.Type) throws -> Int64 { try tape.pointee.decodeInt64(at: index) }
+    func decode(_ type: UInt.Type) throws -> UInt { try tape.pointee.decodeUnsigned(UInt.self, at: index) }
+    func decode(_ type: UInt8.Type) throws -> UInt8 { try tape.pointee.decodeUnsigned(UInt8.self, at: index) }
+    func decode(_ type: UInt16.Type) throws -> UInt16 { try tape.pointee.decodeUnsigned(UInt16.self, at: index) }
+    func decode(_ type: UInt32.Type) throws -> UInt32 { try tape.pointee.decodeUnsigned(UInt32.self, at: index) }
+    func decode(_ type: UInt64.Type) throws -> UInt64 { try tape.pointee.decodeUInt64(at: index) }
 
     func decode<T: Decodable>(_ type: T.Type) throws -> T {
         let decoder = PopTapeDecoder(

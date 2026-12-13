@@ -242,7 +242,7 @@ enum RyuDouble {
             let d = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
             var v = output
             var k = olength
-            DirectJSONWriter.twoDigitTable.withUTF8Buffer { tbl in
+            RawJSONBuffer.twoDigitTable.withUTF8Buffer { tbl in
                 while v >= 100 {
                     let q = v / 100
                     let r = Int(v &- q &* 100) &* 2
@@ -331,14 +331,14 @@ enum RyuDouble {
                     let h = sciExp / 100
                     let r = (sciExp &- h &* 100) &* 2
                     dst[pos] = UInt8(h) &+ 0x30
-                    DirectJSONWriter.twoDigitTable.withUTF8Buffer { tbl in
+                    RawJSONBuffer.twoDigitTable.withUTF8Buffer { tbl in
                         dst[pos &+ 1] = tbl[r]
                         dst[pos &+ 2] = tbl[r &+ 1]
                     }
                     pos &+= 3
                 } else if sciExp >= 10 {
                     let r = sciExp &* 2
-                    DirectJSONWriter.twoDigitTable.withUTF8Buffer { tbl in
+                    RawJSONBuffer.twoDigitTable.withUTF8Buffer { tbl in
                         dst[pos] = tbl[r]
                         dst[pos &+ 1] = tbl[r &+ 1]
                     }

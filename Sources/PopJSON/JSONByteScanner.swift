@@ -1,0 +1,330 @@
+import Foundation
+
+/// Shared low-level UTF-8, SWAR ASCII, RFC 8259 escape/number validation, and
+/// exact IEEE-754 float finalization primitives used by `DirectJSONParser` and
+/// `PopJSONDecoder`.
+@usableFromInline
+enum JSONByteScanner {
+    /// Advances `cursor` in 8-byte SWAR chunks while every byte is printable
+    /// ASCII (`0x20...0x7F`) and neither `"` (`0x22`) nor `\` (`0x5C`).
+    /// On little-endian targets, jumps directly to the first special byte inside
+    /// the terminating chunk.
+    @inline(__always)
+    static func skipPlainASCII8(
+        bytes: UnsafePointer<UInt8>,
+        count: Int,
+        cursor: inout Int
+    ) {
+        let rawBase = UnsafeRawPointer(bytes)
+        while cursor &+ 8 <= count {
+            let word = rawBase.loadUnaligned(fromByteOffset: cursor, as: UInt64.self)
+            let q = word ^ 0x2222_2222_2222_2222
+            let b = word ^ 0x5C5C_5C5C_5C5C_5C5C
+            let hasQuote = (q &- 0x0101_0101_0101_0101) & ~q
+            let hasBackslash = (b &- 0x0101_0101_0101_0101) & ~b
+            // `word | (word &- 0x20..20)` sets bit 7 iff a byte is >= 0x80 or < 0x20.
+            let special = (word | (word &- 0x2020_2020_2020_2020) | hasQuote | hasBackslash) & 0x8080_8080_8080_8080
+            if special == 0 {
+                cursor &+= 8
+                continue
+            }
+            #if _endian(little)
+            cursor &+= special.trailingZeroBitCount >> 3
+            #endif
+            return
+        }
+    }
+
+    /// Validates a contiguous run of multibyte UTF-8 sequences (RFC 3629)
+    /// starting at `cursor` until an ASCII byte (`< 0x80`) or end-of-buffer.
+    @inline(__always)
+    static func validateUTF8Run(
+        bytes: UnsafePointer<UInt8>,
+        count: Int,
+        cursor: inout Int
+    ) throws {
+        while cursor < count {
+            let first = bytes[cursor]
+            if first < 0x80 {
+                return
+            }
+            // Fast path for common 3-byte BMP scalars (CJK, Hiragana, Katakana, Hangul, symbols).
+            if first >= 0xE1 && first <= 0xEF && first != 0xED {
+                guard cursor &+ 3 <= count,
+                      (bytes[cursor &+ 1] & 0xC0) == 0x80,
+                      (bytes[cursor &+ 2] & 0xC0) == 0x80 else {
+                    throw DirectJSONError.invalidUTF8
+                }
+                cursor &+= 3
+                continue
+            }
+            if first >= 0xC2 && first <= 0xDF {
+                guard cursor &+ 2 <= count,
+                      (bytes[cursor &+ 1] & 0xC0) == 0x80 else {
+                    throw DirectJSONError.invalidUTF8
+                }
+                cursor &+= 2
+                continue
+            }
+            if first == 0xE0 {
+                guard cursor &+ 3 <= count,
+                      bytes[cursor &+ 1] >= 0xA0 && bytes[cursor &+ 1] <= 0xBF,
+                      (bytes[cursor &+ 2] & 0xC0) == 0x80 else {
+                    throw DirectJSONError.invalidUTF8
+                }
+                cursor &+= 3
+                continue
+            }
+            if first == 0xED {
+                guard cursor &+ 3 <= count,
+                      bytes[cursor &+ 1] >= 0x80 && bytes[cursor &+ 1] <= 0x9F,
+                      (bytes[cursor &+ 2] & 0xC0) == 0x80 else {
+                    throw DirectJSONError.invalidUTF8
+                }
+                cursor &+= 3
+                continue
+            }
+            if first >= 0xF0 && first <= 0xF4 {
+                guard cursor &+ 4 <= count else {
+                    throw DirectJSONError.invalidUTF8
+                }
+                let second = bytes[cursor &+ 1]
+                if first == 0xF0 {
+                    guard second >= 0x90 && second <= 0xBF else { throw DirectJSONError.invalidUTF8 }
+                } else if first == 0xF4 {
+                    guard second >= 0x80 && second <= 0x8F else { throw DirectJSONError.invalidUTF8 }
+                } else {
+                    guard (second & 0xC0) == 0x80 else { throw DirectJSONError.invalidUTF8 }
+                }
+                guard (bytes[cursor &+ 2] & 0xC0) == 0x80,
+                      (bytes[cursor &+ 3] & 0xC0) == 0x80 else {
+                    throw DirectJSONError.invalidUTF8
+                }
+                cursor &+= 4
+                continue
+            }
+            throw DirectJSONError.invalidUTF8
+        }
+    }
+
+    /// Validates a single RFC 8259 escape sequence starting at the `\` byte and
+    /// advances `cursor` past it (including valid UTF-16 surrogate pairs).
+    @inline(__always)
+    static func validateEscape(
+        bytes: UnsafePointer<UInt8>,
+        count: Int,
+        cursor: inout Int
+    ) throws {
+        let escapeStart = cursor
+        cursor &+= 1 // skip '\'
+        guard cursor < count else {
+            throw DirectJSONError.invalidEscape(offset: escapeStart)
+        }
+        let esc = bytes[cursor]
+        cursor &+= 1
+        switch esc {
+        case 0x22, 0x5C, 0x2F, 0x62, 0x66, 0x6E, 0x72, 0x74:
+            return
+        case 0x75:
+            let unit = try parseValidatedHex4(bytes: bytes, count: count, cursor: &cursor, errorOffset: escapeStart)
+            if unit >= 0xD800 && unit <= 0xDBFF {
+                guard cursor &+ 6 <= count,
+                      bytes[cursor] == 0x5C,
+                      bytes[cursor &+ 1] == 0x75 else {
+                    throw DirectJSONError.invalidEscape(offset: escapeStart)
+                }
+                cursor &+= 2
+                let low = try parseValidatedHex4(bytes: bytes, count: count, cursor: &cursor, errorOffset: escapeStart)
+                guard low >= 0xDC00 && low <= 0xDFFF else {
+                    throw DirectJSONError.invalidEscape(offset: escapeStart)
+                }
+            } else if unit >= 0xDC00 && unit <= 0xDFFF {
+                throw DirectJSONError.invalidEscape(offset: escapeStart)
+            }
+        default:
+            throw DirectJSONError.invalidEscape(offset: escapeStart)
+        }
+    }
+
+    /// Validates an RFC 8259 JSON number starting at `cursor`, advances `cursor`
+    /// past it, and returns `true` iff it contains a fraction or exponent.
+    @inline(__always)
+    static func scanNumber(
+        bytes: UnsafePointer<UInt8>,
+        count: Int,
+        cursor: inout Int
+    ) throws -> Bool {
+        let start = cursor
+        var isFloat = false
+        if bytes[cursor] == 0x2D {
+            cursor &+= 1
+            guard cursor < count else { throw DirectJSONError.invalidNumber(offset: start) }
+        }
+        let first = bytes[cursor]
+        if first == 0x30 {
+            cursor &+= 1
+            if cursor < count, bytes[cursor] >= 0x30, bytes[cursor] <= 0x39 {
+                throw DirectJSONError.invalidNumber(offset: start)
+            }
+        } else if first >= 0x31 && first <= 0x39 {
+            cursor &+= 1
+            while cursor < count, (bytes[cursor] &- 0x30) <= 9 { cursor &+= 1 }
+        } else {
+            throw DirectJSONError.invalidNumber(offset: start)
+        }
+        if cursor < count, bytes[cursor] == 0x2E {
+            isFloat = true
+            cursor &+= 1
+            guard cursor < count, (bytes[cursor] &- 0x30) <= 9 else {
+                throw DirectJSONError.invalidNumber(offset: start)
+            }
+            while cursor < count, (bytes[cursor] &- 0x30) <= 9 { cursor &+= 1 }
+        }
+        if cursor < count, bytes[cursor] == 0x65 || bytes[cursor] == 0x45 {
+            isFloat = true
+            cursor &+= 1
+            if cursor < count, bytes[cursor] == 0x2B || bytes[cursor] == 0x2D {
+                cursor &+= 1
+            }
+            guard cursor < count, (bytes[cursor] &- 0x30) <= 9 else {
+                throw DirectJSONError.invalidNumber(offset: start)
+            }
+            while cursor < count, (bytes[cursor] &- 0x30) <= 9 { cursor &+= 1 }
+        }
+        return isFloat
+    }
+
+    /// Finalizes a scanned decimal number into an exact IEEE-754 `Double` using
+    /// the single-rounding power-of-10 fast path, Eisel-Lemire, or exact stdlib
+    /// fallback (rejecting non-finite overflow).
+    @inlinable
+    @inline(__always)
+    static func finalizeDouble(
+        bytes: UnsafePointer<UInt8>,
+        start: Int,
+        end: Int,
+        mantissa: UInt64,
+        sigDigits: Int,
+        exp10: Int,
+        isNegative: Bool,
+        truncated: Bool,
+        expOverflowed: Bool
+    ) throws -> Double {
+        if !expOverflowed {
+            if !truncated && sigDigits <= 15 && exp10 >= -22 && exp10 <= 22 {
+                let value = exp10 >= 0
+                    ? Double(mantissa) * DirectJSONParser.powerOf10(exp10)
+                    : Double(mantissa) / DirectJSONParser.powerOf10(-exp10)
+                return isNegative ? -value : value
+            }
+            if let fast = EiselLemire.parse(
+                mantissa: mantissa,
+                exp10: exp10,
+                isNegative: isNegative,
+                truncated: truncated
+            ) {
+                return fast
+            }
+        }
+        return try parseExactDoubleFallback(bytes: bytes, start: start, end: end)
+    }
+
+    @usableFromInline
+    @inline(never)
+    static func parseExactDoubleFallback(
+        bytes: UnsafePointer<UInt8>,
+        start: Int,
+        end: Int
+    ) throws -> Double {
+        let text = String(
+            decoding: UnsafeBufferPointer(start: bytes.advanced(by: start), count: end &- start),
+            as: UTF8.self
+        )
+        guard let value = Double(text), value.isFinite else {
+            throw DirectJSONError.invalidNumber(offset: start)
+        }
+        return value
+    }
+
+    /// Computes an overflow-safe doubled capacity `>= minCapacity`.
+    @inline(__always)
+    static func grownCapacity(current: Int, minCapacity: Int, floor: Int = 512) -> Int {
+        var newCap = max(floor, current)
+        while newCap < minCapacity {
+            let (doubled, overflow) = newCap.multipliedReportingOverflow(by: 2)
+            if overflow || doubled <= newCap {
+                return minCapacity
+            }
+            newCap = doubled
+        }
+        return newCap
+    }
+
+    @inline(__always)
+    static func hexValue(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39: return byte &- 0x30
+        case 0x41...0x46: return byte &- 0x41 &+ 10
+        case 0x61...0x66: return byte &- 0x61 &+ 10
+        default: return nil
+        }
+    }
+
+    @inline(__always)
+    static func parseValidatedHex4(
+        bytes: UnsafePointer<UInt8>,
+        count: Int,
+        cursor: inout Int,
+        errorOffset: Int
+    ) throws -> UInt16 {
+        guard cursor &+ 4 <= count,
+              let h0 = hexValue(bytes[cursor]),
+              let h1 = hexValue(bytes[cursor &+ 1]),
+              let h2 = hexValue(bytes[cursor &+ 2]),
+              let h3 = hexValue(bytes[cursor &+ 3]) else {
+            throw DirectJSONError.invalidEscape(offset: errorOffset)
+        }
+        cursor &+= 4
+        return (UInt16(h0) &<< 12) | (UInt16(h1) &<< 8) | (UInt16(h2) &<< 4) | UInt16(h3)
+    }
+
+    /// Parses 4 pre-validated ASCII hex digits at `offset`.
+    @inline(__always)
+    static func parseHex4Unchecked(bytes: UnsafePointer<UInt8>, at offset: Int) -> UInt16 {
+        @inline(__always)
+        func hex(_ b: UInt8) -> UInt16 {
+            if b <= 0x39 { return UInt16(b &- 0x30) }
+            if b <= 0x46 { return UInt16(b &- 0x41 &+ 10) }
+            return UInt16(b &- 0x61 &+ 10)
+        }
+        return (hex(bytes[offset]) &<< 12)
+            | (hex(bytes[offset &+ 1]) &<< 8)
+            | (hex(bytes[offset &+ 2]) &<< 4)
+            | hex(bytes[offset &+ 3])
+    }
+
+    /// Encodes a valid Unicode scalar (`0...0x10FFFF`) into `dst` at `pos` and
+    /// returns the updated write offset.
+    @inline(__always)
+    static func writeUTF8Scalar(_ v: UInt32, to dst: UnsafeMutablePointer<UInt8>, at pos: Int) -> Int {
+        if v < 0x80 {
+            dst[pos] = UInt8(truncatingIfNeeded: v)
+            return pos &+ 1
+        } else if v < 0x800 {
+            dst[pos] = UInt8(0xC0 | (v >> 6))
+            dst[pos &+ 1] = UInt8(0x80 | (v & 0x3F))
+            return pos &+ 2
+        } else if v < 0x10000 {
+            dst[pos] = UInt8(0xE0 | (v >> 12))
+            dst[pos &+ 1] = UInt8(0x80 | ((v >> 6) & 0x3F))
+            dst[pos &+ 2] = UInt8(0x80 | (v & 0x3F))
+            return pos &+ 3
+        } else {
+            dst[pos] = UInt8(0xF0 | (v >> 18))
+            dst[pos &+ 1] = UInt8(0x80 | ((v >> 12) & 0x3F))
+            dst[pos &+ 2] = UInt8(0x80 | ((v >> 6) & 0x3F))
+            dst[pos &+ 3] = UInt8(0x80 | (v & 0x3F))
+            return pos &+ 4
+        }
+    }
+}

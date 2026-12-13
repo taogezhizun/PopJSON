@@ -15,10 +15,10 @@ public enum JSONValue: Sendable, Codable, Equatable, Hashable {
             self = .null
         } else if let string = try? container.decode(String.self) {
             self = .string(string)
-        } else if let number = try? container.decode(Double.self) {
-            self = .number(number)
         } else if let bool = try? container.decode(Bool.self) {
             self = .bool(bool)
+        } else if let number = try? container.decode(Double.self) {
+            self = .number(number)
         } else if let object = try? container.decode([String: JSONValue].self) {
             self = .object(object)
         } else if let array = try? container.decode([JSONValue].self) {

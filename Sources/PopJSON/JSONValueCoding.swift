@@ -5,7 +5,7 @@ import Foundation
 /// without the bytes in between: `Data` as Base64, `URL` as its absolute
 /// string, `Date` as seconds since the reference date, nil optionals
 /// omitted.
-public struct JSONValueEncoder {
+public struct JSONValueEncoder: Sendable {
     public init() {}
 
     public func encode<T: Encodable>(_ value: T) throws -> JSONValue {
@@ -15,7 +15,7 @@ public struct JSONValueEncoder {
 
 /// Decodes a value straight from a `JSONValue`, as a default `JSONDecoder`
 /// would from that value's encoding.
-public struct JSONValueDecoder {
+public struct JSONValueDecoder: Sendable {
     public init() {}
 
     public func decode<T: Decodable>(_ type: T.Type, from value: JSONValue) throws -> T {
@@ -360,7 +360,14 @@ private func decodeString(_ value: JSONValue, _ codingPath: [any CodingKey]) thr
 
 private func decodeFloating<T: BinaryFloatingPoint>(_ value: JSONValue, as type: T.Type, _ codingPath: [any CodingKey]) throws -> T {
     guard case .number(let number) = value else { throw JSONValueDecoding.mismatch(type, value, codingPath) }
-    return T(number)
+    let converted = T(number)
+    guard converted.isFinite else {
+        throw DecodingError.dataCorrupted(DecodingError.Context(
+            codingPath: codingPath,
+            debugDescription: "Parsed JSON number <\(number)> does not fit in \(type)."
+        ))
+    }
+    return converted
 }
 
 private func decodeInteger<T: FixedWidthInteger>(_ value: JSONValue, as type: T.Type, _ codingPath: [any CodingKey]) throws -> T {

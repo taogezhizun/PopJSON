@@ -7,7 +7,7 @@ import Musl
 #endif
 import Foundation
 
-/// Errors thrown by PopAgent's direct UTF-8 JSON value parser.
+/// Errors thrown by PopJSON's direct UTF-8 JSON parser and writer.
 public enum DirectJSONError: Error, Sendable, Equatable {
     case emptyInput
     case invalidUTF8
@@ -26,9 +26,9 @@ public enum DirectJSONError: Error, Sendable, Equatable {
 /// without routing through `Foundation.JSONDecoder` or throwing trial-and-error
 /// `DecodingError`s.
 ///
-/// Conforming types (`JSONValue`, `ClaudeJSONValue`, `CodexJSONValue`,
-/// `PiJSONValue`) inherit specialized `decode` and `decodeLines` entrypoints
-/// via the protocol extension below.
+/// Conforming types (such as `JSONValue` or custom domain AST enums) inherit
+/// specialized `decodeDirect` and `decodeDirectLines` entrypoints via the
+/// protocol extension below.
 public protocol DirectJSONTree {
     static func directJSONNull() -> Self
     static func directJSONBool(_ value: Bool) -> Self
@@ -179,8 +179,8 @@ public enum DirectJSONLines {
 /// Uses first-byte dispatch, SWAR `UInt64` string scanning, exact fast-path integer
 /// and floating-point parsing, strict UTF-8 validation, and reusable scratch
 /// space for escaped strings. Marked `@inlinable` across `DirectJSONTree`
-/// entrypoints so cross-module trees (`ClaudeJSONValue`, `CodexJSONValue`,
-/// `PiJSONValue`) compile down to fully specialized non-generic machine code.
+/// entrypoints so cross-module tree types compile down to fully specialized
+/// non-generic machine code.
 public struct DirectJSONParser {
     public static let defaultMaxDepth = 512
 
@@ -378,6 +378,7 @@ public struct DirectJSONParser {
     /// Rewinds the parser to a previously captured offset.
     @inlinable @inline(__always)
     public mutating func seek(to offset: Int) {
+        precondition(offset >= 0 && offset <= count, "DirectJSONParser.seek offset out of bounds")
         cursor = offset
     }
 
@@ -571,7 +572,10 @@ public struct DirectJSONParser {
                     throw DirectJSONError.unescapedControlCharacter(offset: cursor)
                 }
                 if b >= 0x80 {
-                    try advanceValidatedUTF8Sequence()
+                    try advanceValidatedUTF8Run()
+                    if cursor < count && bytes[cursor] == 0x22 {
+                        continue
+                    }
                     break
                 }
                 cursor &+= 1
@@ -736,40 +740,17 @@ public struct DirectJSONParser {
                     return
                 }
                 if b == 0x5C {
-                    let escapeStart = cursor
-                    cursor &+= 1
-                    guard cursor < count else { throw DirectJSONError.invalidEscape(offset: escapeStart) }
-                    let esc = bytes[cursor]
-                    cursor &+= 1
-                    switch esc {
-                    case 0x22, 0x5C, 0x2F, 0x62, 0x66, 0x6E, 0x72, 0x74:
-                        break
-                    case 0x75:
-                        let unit = try parseHex4(errorOffset: escapeStart)
-                        if unit >= 0xD800 && unit <= 0xDBFF {
-                            guard cursor + 6 <= count,
-                                  bytes[cursor] == 0x5C,
-                                  bytes[cursor &+ 1] == 0x75 else {
-                                throw DirectJSONError.invalidEscape(offset: escapeStart)
-                            }
-                            cursor &+= 2
-                            let low = try parseHex4(errorOffset: escapeStart)
-                            guard low >= 0xDC00 && low <= 0xDFFF else {
-                                throw DirectJSONError.invalidEscape(offset: escapeStart)
-                            }
-                        } else if unit >= 0xDC00 && unit <= 0xDFFF {
-                            throw DirectJSONError.invalidEscape(offset: escapeStart)
-                        }
-                    default:
-                        throw DirectJSONError.invalidEscape(offset: escapeStart)
-                    }
+                    try JSONByteScanner.validateEscape(bytes: bytes, count: count, cursor: &cursor)
                     break
                 }
                 if b < 0x20 {
                     throw DirectJSONError.unescapedControlCharacter(offset: cursor)
                 }
                 if b >= 0x80 {
-                    try advanceValidatedUTF8Sequence()
+                    try advanceValidatedUTF8Run()
+                    if cursor < count && bytes[cursor] == 0x22 {
+                        continue
+                    }
                     break
                 }
                 cursor &+= 1
@@ -779,40 +760,7 @@ public struct DirectJSONParser {
     }
 
     private mutating func skipNumber() throws {
-        let start = cursor
-        if bytes[cursor] == 0x2D {
-            cursor &+= 1
-            guard cursor < count else { throw DirectJSONError.invalidNumber(offset: start) }
-        }
-        let first = bytes[cursor]
-        if first == 0x30 {
-            cursor &+= 1
-            if cursor < count, bytes[cursor] >= 0x30, bytes[cursor] <= 0x39 {
-                throw DirectJSONError.invalidNumber(offset: start)
-            }
-        } else if first >= 0x31 && first <= 0x39 {
-            cursor &+= 1
-            while cursor < count, (bytes[cursor] &- 0x30) <= 9 { cursor &+= 1 }
-        } else {
-            throw DirectJSONError.invalidNumber(offset: start)
-        }
-        if cursor < count, bytes[cursor] == 0x2E {
-            cursor &+= 1
-            guard cursor < count, (bytes[cursor] &- 0x30) <= 9 else {
-                throw DirectJSONError.invalidNumber(offset: start)
-            }
-            while cursor < count, (bytes[cursor] &- 0x30) <= 9 { cursor &+= 1 }
-        }
-        if cursor < count, bytes[cursor] == 0x65 || bytes[cursor] == 0x45 {
-            cursor &+= 1
-            if cursor < count, bytes[cursor] == 0x2B || bytes[cursor] == 0x2D {
-                cursor &+= 1
-            }
-            guard cursor < count, (bytes[cursor] &- 0x30) <= 9 else {
-                throw DirectJSONError.invalidNumber(offset: start)
-            }
-            while cursor < count, (bytes[cursor] &- 0x30) <= 9 { cursor &+= 1 }
-        }
+        _ = try JSONByteScanner.scanNumber(bytes: bytes, count: count, cursor: &cursor)
     }
 
     // MARK: - Recursive Descent Core
@@ -1007,29 +955,9 @@ public struct DirectJSONParser {
 
     // MARK: - Strings (SWAR UInt64 + Tight Scalar Tail + Strict UTF-8)
 
-    /// Advances `cursor` in 8-byte SWAR chunks while every byte is printable
-    /// ASCII (`0x20...0x7F`) and neither `"` (`0x22`) nor `\` (`0x5C`).
-    /// On little-endian targets, jumps directly to the first special byte inside
-    /// the terminating chunk.
     @inline(__always)
     private mutating func skipPlainASCII8() {
-        while cursor + 8 <= count {
-            let word = rawBase.loadUnaligned(fromByteOffset: cursor, as: UInt64.self)
-            let q = word ^ 0x2222_2222_2222_2222
-            let b = word ^ 0x5C5C_5C5C_5C5C_5C5C
-            let hasQuote = (q &- 0x0101_0101_0101_0101) & ~q
-            let hasBackslash = (b &- 0x0101_0101_0101_0101) & ~b
-            // `word | (word &- 0x20..20)` sets bit 7 iff a byte is >= 0x80 or < 0x20.
-            let special = (word | (word &- 0x2020_2020_2020_2020) | hasQuote | hasBackslash) & 0x8080_8080_8080_8080
-            if special == 0 {
-                cursor &+= 8
-                continue
-            }
-            #if _endian(little)
-            cursor &+= special.trailingZeroBitCount >> 3
-            #endif
-            return
-        }
+        JSONByteScanner.skipPlainASCII8(bytes: bytes, count: count, cursor: &cursor)
     }
 
     @usableFromInline
@@ -1059,7 +987,10 @@ public struct DirectJSONParser {
                     throw DirectJSONError.unescapedControlCharacter(offset: cursor)
                 }
                 if b >= 0x80 {
-                    try advanceValidatedUTF8Sequence()
+                    try advanceValidatedUTF8Run()
+                    if cursor < count && bytes[cursor] == 0x22 {
+                        continue
+                    }
                     break
                 }
                 cursor &+= 1
@@ -1096,7 +1027,10 @@ public struct DirectJSONParser {
                     throw DirectJSONError.unescapedControlCharacter(offset: cursor)
                 }
                 if b >= 0x80 {
-                    try advanceValidatedUTF8Sequence()
+                    try advanceValidatedUTF8Run()
+                    if cursor < count && bytes[cursor] == 0x22 {
+                        continue
+                    }
                     break
                 }
                 cursor &+= 1
@@ -1156,15 +1090,12 @@ public struct DirectJSONParser {
 
     @inline(__always)
     private mutating func parseHex4(errorOffset: Int) throws -> UInt32 {
-        guard cursor + 4 <= count,
-              let h0 = Self.hexValue(bytes[cursor]),
-              let h1 = Self.hexValue(bytes[cursor &+ 1]),
-              let h2 = Self.hexValue(bytes[cursor &+ 2]),
-              let h3 = Self.hexValue(bytes[cursor &+ 3]) else {
-            throw DirectJSONError.invalidEscape(offset: errorOffset)
-        }
-        cursor &+= 4
-        return (UInt32(h0) << 12) | (UInt32(h1) << 8) | (UInt32(h2) << 4) | UInt32(h3)
+        UInt32(try JSONByteScanner.parseValidatedHex4(
+            bytes: bytes,
+            count: count,
+            cursor: &cursor,
+            errorOffset: errorOffset
+        ))
     }
 
     @inline(__always)
@@ -1187,40 +1118,8 @@ public struct DirectJSONParser {
     }
 
     @inline(__always)
-    private mutating func advanceValidatedUTF8Sequence() throws {
-        let first = bytes[cursor]
-        let length: Int
-        switch first {
-        case 0xC2...0xDF: length = 2
-        case 0xE0...0xEF: length = 3
-        case 0xF0...0xF4: length = 4
-        default:
-            throw DirectJSONError.invalidUTF8
-        }
-        guard cursor + length <= count else {
-            throw DirectJSONError.invalidUTF8
-        }
-        let second = bytes[cursor &+ 1]
-        guard second >= 0x80 && second <= 0xBF else {
-            throw DirectJSONError.invalidUTF8
-        }
-        if first == 0xE0, second < 0xA0 { throw DirectJSONError.invalidUTF8 }
-        if first == 0xED, second > 0x9F { throw DirectJSONError.invalidUTF8 }
-        if first == 0xF0, second < 0x90 { throw DirectJSONError.invalidUTF8 }
-        if first == 0xF4, second > 0x8F { throw DirectJSONError.invalidUTF8 }
-        if length >= 3 {
-            let third = bytes[cursor &+ 2]
-            guard third >= 0x80 && third <= 0xBF else {
-                throw DirectJSONError.invalidUTF8
-            }
-        }
-        if length == 4 {
-            let fourth = bytes[cursor &+ 3]
-            guard fourth >= 0x80 && fourth <= 0xBF else {
-                throw DirectJSONError.invalidUTF8
-            }
-        }
-        cursor &+= length
+    private mutating func advanceValidatedUTF8Run() throws {
+        try JSONByteScanner.validateUTF8Run(bytes: bytes, count: count, cursor: &cursor)
     }
 
     // MARK: - Numbers (Strict RFC 8259 + Fast Exact Int64 / Eisel-Lemire Double)
@@ -1318,29 +1217,43 @@ public struct DirectJSONParser {
                 throw DirectJSONError.invalidNumber(offset: start)
             }
             var parsedExp = 0
+            var expOverflowed = false
             while cursor < count {
                 let d = bytes[cursor] &- 0x30
                 if d > 9 { break }
-                if parsedExp < 10_000 {
+                if parsedExp < 100_000_000 {
                     parsedExp = parsedExp &* 10 &+ Int(d)
+                } else {
+                    expOverflowed = true
                 }
                 cursor &+= 1
             }
-            exp10 += expNegative ? -parsedExp : parsedExp
+            let (combined, ov) = exp10.addingReportingOverflow(expNegative ? -parsedExp : parsedExp)
+            if ov { expOverflowed = true } else { exp10 = combined }
+            return try JSONByteScanner.finalizeDouble(
+                bytes: bytes,
+                start: start,
+                end: cursor,
+                mantissa: mantissa,
+                sigDigits: sigDigits,
+                exp10: exp10,
+                isNegative: isNegative,
+                truncated: truncated,
+                expOverflowed: expOverflowed
+            )
         }
 
-        if !truncated && sigDigits <= 15 && exp10 >= -22 && exp10 <= 22 {
-            let value = exp10 >= 0
-                ? Double(mantissa) * Self.powerOf10(exp10)
-                : Double(mantissa) / Self.powerOf10(-exp10)
-            return isNegative ? -value : value
-        }
-
-        if let fast = EiselLemire.parse(mantissa: mantissa, exp10: exp10, isNegative: isNegative, truncated: truncated) {
-            return fast
-        }
-
-        return try parseExactDoubleFallback(start: start, end: cursor)
+        return try JSONByteScanner.finalizeDouble(
+            bytes: bytes,
+            start: start,
+            end: cursor,
+            mantissa: mantissa,
+            sigDigits: sigDigits,
+            exp10: exp10,
+            isNegative: isNegative,
+            truncated: truncated,
+            expOverflowed: false
+        )
     }
 
     @inlinable
@@ -1439,6 +1352,7 @@ public struct DirectJSONParser {
             }
         }
 
+        var expOverflowed = false
         if cursor < count, bytes[cursor] == 0x65 || bytes[cursor] == 0x45 { // 'e' or 'E'
             cursor &+= 1
             var expNegative = false
@@ -1457,29 +1371,28 @@ public struct DirectJSONParser {
             while cursor < count {
                 let d = bytes[cursor] &- 0x30
                 if d > 9 { break }
-                if parsedExp < 10_000 {
+                if parsedExp < 100_000_000 {
                     parsedExp = parsedExp &* 10 &+ Int(d)
+                } else {
+                    expOverflowed = true
                 }
                 cursor &+= 1
             }
-            exp10 += expNegative ? -parsedExp : parsedExp
+            let (combined, ov) = exp10.addingReportingOverflow(expNegative ? -parsedExp : parsedExp)
+            if ov { expOverflowed = true } else { exp10 = combined }
         }
 
-        // Exact single-rounding IEEE-754 fast path:
-        // mantissa < 10^15 (< 2^53) and |exp10| <= 22 (10^0...10^22 are exact Doubles).
-        if !truncated && sigDigits <= 15 && exp10 >= -22 && exp10 <= 22 {
-            let value = exp10 >= 0
-                ? Double(mantissa) * Self.powerOf10(exp10)
-                : Double(mantissa) / Self.powerOf10(-exp10)
-            return tree.directJSONDouble(isNegative ? -value : value)
-        }
-
-        // Eisel-Lemire exact IEEE-754 fast path (up to 19+ digits, exp10 in -342...308).
-        if let fast = EiselLemire.parse(mantissa: mantissa, exp10: exp10, isNegative: isNegative, truncated: truncated) {
-            return tree.directJSONDouble(fast)
-        }
-
-        return tree.directJSONDouble(try parseExactDoubleFallback(start: start, end: cursor))
+        return tree.directJSONDouble(try JSONByteScanner.finalizeDouble(
+            bytes: bytes,
+            start: start,
+            end: cursor,
+            mantissa: mantissa,
+            sigDigits: sigDigits,
+            exp10: exp10,
+            isNegative: isNegative,
+            truncated: truncated,
+            expOverflowed: expOverflowed
+        ))
     }
 
     @inlinable
@@ -1492,28 +1405,12 @@ public struct DirectJSONParser {
 
     @usableFromInline
     func parseExactDoubleFallback(start: Int, end: Int) throws -> Double {
-        let text = String(
-            decoding: UnsafeBufferPointer(start: bytes.advanced(by: start), count: end - start),
-            as: UTF8.self
-        )
-        guard let value = Double(text), value.isFinite else {
-            throw DirectJSONError.invalidNumber(offset: start)
-        }
-        return value
+        try JSONByteScanner.parseExactDoubleFallback(bytes: bytes, start: start, end: end)
     }
 
-    @inline(__always)
-    private static func hexValue(_ byte: UInt8) -> UInt8? {
-        switch byte {
-        case 0x30...0x39: byte &- 0x30
-        case 0x41...0x46: byte &- 0x41 &+ 10
-        case 0x61...0x66: byte &- 0x61 &+ 10
-        default: nil
-        }
-    }
 }
 
-// MARK: - PopAI.JSONValue Direct Decoding
+// MARK: - JSONValue Direct Decoding
 
 extension JSONValue: DirectJSONTree {
     @inlinable @inline(__always) public static func directJSONNull() -> JSONValue { .null }

@@ -7,17 +7,19 @@ import Musl
 #endif
 import Foundation
 
-/// High-performance, pure-Swift UTF-8 JSON byte writer.
-///
-/// Writes directly into a single contiguous raw byte buffer using SWAR 8-byte
-/// string escape scanning, two-digit table integer formatting, and zero-copy
-/// `Data` handoff on completion.
-public final class DirectJSONWriter {
+// MARK: - Shared Raw UTF-8 JSON Buffer (Zero-Duplication Value Core)
+
+/// Low-level contiguous raw UTF-8 JSON byte buffer shared by `DirectJSONWriter`
+/// and `PopJSONEncoder`. Stored inline inside owning classes so both public
+/// streaming writes and `Codable` encoding share one implementation with zero
+/// extra heap allocation or indirection.
+@usableFromInline
+struct RawJSONBuffer {
     @usableFromInline var buffer: UnsafeMutablePointer<UInt8>
     @usableFromInline var capacity: Int
     @usableFromInline var count: Int = 0
     @usableFromInline var ownsBuffer: Bool = true
-    public let escapeSlashes: Bool
+    @usableFromInline let escapeSlashes: Bool
 
     @usableFromInline
     static let twoDigitTable: StaticString =
@@ -26,25 +28,29 @@ public final class DirectJSONWriter {
     @usableFromInline
     static let hexTable: StaticString = "0123456789abcdef"
 
-    public init(initialCapacity: Int = 4096, escapeSlashes: Bool = false) {
+    @usableFromInline
+    init(initialCapacity: Int, escapeSlashes: Bool) {
         let cap = max(64, initialCapacity)
         guard let raw = malloc(cap) else {
-            fatalError("DirectJSONWriter failed to allocate \(cap) bytes")
+            fatalError("PopJSON failed to allocate \(cap) bytes")
         }
         self.buffer = raw.assumingMemoryBound(to: UInt8.self)
         self.capacity = cap
         self.escapeSlashes = escapeSlashes
     }
 
-    deinit {
+    @usableFromInline
+    mutating func deallocate() {
         if ownsBuffer {
             free(buffer)
+            ownsBuffer = false
+            capacity = 0
+            count = 0
         }
     }
 
-    /// Ensures space for at least `additional` more bytes.
     @inlinable @inline(__always)
-    public func ensureCapacity(_ additional: Int) {
+    mutating func ensureCapacity(_ additional: Int) {
         let needed = count &+ additional
         if needed > capacity {
             grow(minCapacity: needed)
@@ -52,22 +58,27 @@ public final class DirectJSONWriter {
     }
 
     @usableFromInline
-    func grow(minCapacity: Int) {
-        var newCap = capacity &* 2
-        while newCap < minCapacity {
-            newCap &*= 2
+    @inline(never)
+    mutating func grow(minCapacity: Int) {
+        let newCap = JSONByteScanner.grownCapacity(current: capacity, minCapacity: minCapacity, floor: 512)
+        let raw: UnsafeMutableRawPointer?
+        if ownsBuffer {
+            raw = realloc(buffer, newCap)
+        } else {
+            raw = malloc(newCap)
         }
-        guard let raw = realloc(buffer, newCap) else {
-            fatalError("DirectJSONWriter failed to reallocate \(newCap) bytes")
+        guard let raw else {
+            fatalError("PopJSON failed to allocate \(newCap) bytes")
         }
         buffer = raw.assumingMemoryBound(to: UInt8.self)
         capacity = newCap
+        ownsBuffer = true
     }
 
-    /// Consumes the internal buffer and returns a `Data` without copying.
-    /// After calling this method, the writer is reset to a fresh empty buffer
-    /// if used again (prefer creating a new writer per encode).
-    public func finishData() -> Data {
+    /// Consumes the internal buffer into a zero-copy `Data`. Safe to reuse
+    /// afterward: subsequent writes allocate a fresh backing buffer automatically.
+    @usableFromInline
+    mutating func finishData() -> Data {
         guard ownsBuffer else { return Data() }
         ownsBuffer = false
         let ptr = buffer
@@ -77,27 +88,36 @@ public final class DirectJSONWriter {
         return Data(bytesNoCopy: ptr, count: len, deallocator: .free)
     }
 
-    /// Copies the currently written bytes into a `Data` without consuming the buffer.
-    public func copyData() -> Data {
-        Data(bytes: buffer, count: count)
+    @usableFromInline
+    func copyData() -> Data {
+        guard count > 0 else { return Data() }
+        return Data(bytes: buffer, count: count)
     }
 
-    /// Resets the write cursor to zero while retaining the allocated buffer.
-    public func reset() {
+    @usableFromInline
+    mutating func reset() {
         count = 0
     }
 
-    // MARK: - Primitive Byte Writes
+    // MARK: - Primitive Byte & Literal Writes
 
     @inlinable @inline(__always)
-    public func writeByte(_ byte: UInt8) {
+    mutating func writeByte(_ byte: UInt8) {
         ensureCapacity(1)
         buffer[count] = byte
         count &+= 1
     }
 
     @inlinable @inline(__always)
-    public func writeRawASCII(_ literal: StaticString) {
+    mutating func writeRawBytes(_ src: UnsafePointer<UInt8>, count len: Int) {
+        guard len > 0 else { return }
+        ensureCapacity(len)
+        memcpy(buffer.advanced(by: count), src, len)
+        count &+= len
+    }
+
+    @inlinable @inline(__always)
+    mutating func writeRawASCII(_ literal: StaticString) {
         let len = literal.utf8CodeUnitCount
         ensureCapacity(len)
         literal.withUTF8Buffer { src in
@@ -109,42 +129,32 @@ public final class DirectJSONWriter {
     }
 
     @inlinable @inline(__always)
-    public func writeNull() {
+    mutating func writeNull() {
         ensureCapacity(4)
         let p = buffer.advanced(by: count)
-        p[0] = 0x6E // n
-        p[1] = 0x75 // u
-        p[2] = 0x6C // l
-        p[3] = 0x6C // l
+        p[0] = 0x6E; p[1] = 0x75; p[2] = 0x6C; p[3] = 0x6C
         count &+= 4
     }
 
     @inlinable @inline(__always)
-    public func writeBool(_ value: Bool) {
+    mutating func writeBool(_ value: Bool) {
         if value {
             ensureCapacity(4)
             let p = buffer.advanced(by: count)
-            p[0] = 0x74 // t
-            p[1] = 0x72 // r
-            p[2] = 0x75 // u
-            p[3] = 0x65 // e
+            p[0] = 0x74; p[1] = 0x72; p[2] = 0x75; p[3] = 0x65
             count &+= 4
         } else {
             ensureCapacity(5)
             let p = buffer.advanced(by: count)
-            p[0] = 0x66 // f
-            p[1] = 0x61 // a
-            p[2] = 0x6C // l
-            p[3] = 0x73 // s
-            p[4] = 0x65 // e
+            p[0] = 0x66; p[1] = 0x61; p[2] = 0x6C; p[3] = 0x73; p[4] = 0x65
             count &+= 5
         }
     }
 
     // MARK: - Fast Integer Formatting
 
-    @inlinable
-    public func writeInt64(_ value: Int64) {
+    @inlinable @inline(__always)
+    mutating func writeInt64(_ value: Int64) {
         if value >= 0 {
             writeUInt64(UInt64(bitPattern: value))
         } else {
@@ -155,13 +165,13 @@ public final class DirectJSONWriter {
         }
     }
 
-    @inlinable
-    public func writeInt(_ value: Int) {
+    @inlinable @inline(__always)
+    mutating func writeInt(_ value: Int) {
         writeInt64(Int64(value))
     }
 
-    @inlinable
-    public func writeUInt64(_ value: UInt64) {
+    @inlinable @inline(__always)
+    mutating func writeUInt64(_ value: UInt64) {
         ensureCapacity(20)
         if value < 10 {
             buffer[count] = UInt8(value) &+ 0x30
@@ -213,11 +223,9 @@ public final class DirectJSONWriter {
 
     // MARK: - Floating Point Formatting
 
-    @inlinable
-    public func writeDouble(_ value: Double) throws {
-        guard value.isFinite else {
-            throw DirectJSONError.invalidNumber(offset: count)
-        }
+    /// Writes a pre-validated finite `Double` using integer fast path or Ryu `d2s`.
+    @inlinable @inline(__always)
+    mutating func writeFiniteDouble(_ value: Double) {
         if value == 0 {
             if value.sign == .minus {
                 ensureCapacity(2)
@@ -229,7 +237,6 @@ public final class DirectJSONWriter {
             }
             return
         }
-        // Fast path for exact integer-valued doubles within 2^53.
         let absVal = value.magnitude
         if absVal < 9_007_199_254_740_992.0 {
             let truncated = value.rounded(.towardZero)
@@ -239,15 +246,12 @@ public final class DirectJSONWriter {
             }
         }
         ensureCapacity(32)
-        let written = RyuDouble.write(value, to: buffer.advanced(by: count))
-        count &+= written
+        count &+= RyuDouble.write(value, to: buffer.advanced(by: count))
     }
 
-    @inlinable
-    public func writeFloat(_ value: Float) throws {
-        guard value.isFinite else {
-            throw DirectJSONError.invalidNumber(offset: count)
-        }
+    /// Writes a pre-validated finite `Float`.
+    @inlinable @inline(__always)
+    mutating func writeFiniteFloat(_ value: Float) {
         if value == 0 {
             if value.sign == .minus {
                 ensureCapacity(2)
@@ -278,58 +282,145 @@ public final class DirectJSONWriter {
         }
     }
 
-    // MARK: - SWAR String Escaping
+    // MARK: - String & Key Escaping (Speculative Short Copy + SWAR 8-Byte Scan)
 
-    @inlinable
-    public func writeString(_ string: String) {
+    /// Writes optional `,` + `"` + escaped `key` + `":` in one fused operation.
+    @inlinable @inline(__always)
+    mutating func writeKeyElement(_ key: String, leadingComma: Bool) {
+        var copy = key
+        copy.withUTF8 { utf8 in
+            let len = utf8.count
+            ensureCapacity(len &+ 4)
+            var dstPos = count
+            if leadingComma {
+                buffer[dstPos] = 0x2C // ','
+                dstPos &+= 1
+            }
+            buffer[dstPos] = 0x22 // '"'
+            dstPos &+= 1
+
+            guard len > 0, let src = utf8.baseAddress else {
+                buffer[dstPos] = 0x22
+                buffer[dstPos &+ 1] = 0x3A
+                count = dstPos &+ 2
+                return
+            }
+
+            if len <= 24 && !escapeSlashes {
+                var i = 0
+                while i < len {
+                    let b = src[i]
+                    if b < 0x20 || b == 0x22 || b == 0x5C {
+                        count = dstPos
+                        writeEscapedTail(src: src, len: len, from: i)
+                        ensureCapacity(2)
+                        buffer[count] = 0x22
+                        buffer[count &+ 1] = 0x3A
+                        count &+= 2
+                        return
+                    }
+                    buffer[dstPos] = b
+                    dstPos &+= 1
+                    i &+= 1
+                }
+                buffer[dstPos] = 0x22
+                buffer[dstPos &+ 1] = 0x3A
+                count = dstPos &+ 2
+                return
+            }
+
+            count = dstPos
+            writeStringBody(src: src, len: len)
+            ensureCapacity(2)
+            buffer[count] = 0x22
+            buffer[count &+ 1] = 0x3A
+            count &+= 2
+        }
+    }
+
+    @inlinable @inline(__always)
+    mutating func writeString(_ string: String) {
         var copy = string
         copy.withUTF8 { utf8 in
             writeStringUTF8(utf8)
         }
     }
 
-    @inlinable
-    public func writeStringUTF8(_ utf8: UnsafeBufferPointer<UInt8>) {
+    @inlinable @inline(__always)
+    mutating func writeStringUTF8(_ utf8: UnsafeBufferPointer<UInt8>) {
         let len = utf8.count
-        // Reserve enough for unescaped string + quotes upfront.
         ensureCapacity(len &+ 2)
-        buffer[count] = 0x22 // '"'
-        count &+= 1
+        var dstPos = count
+        buffer[dstPos] = 0x22 // '"'
+        dstPos &+= 1
 
         guard len > 0, let src = utf8.baseAddress else {
-            buffer[count] = 0x22
-            count &+= 1
+            buffer[dstPos] = 0x22
+            count = dstPos &+ 1
             return
         }
 
+        // Speculative single-pass copy for short strings (avoids libc memcpy call overhead).
+        if len <= 24 && !escapeSlashes {
+            var i = 0
+            while i < len {
+                let b = src[i]
+                if b < 0x20 || b == 0x22 || b == 0x5C {
+                    count = dstPos
+                    writeEscapedTail(src: src, len: len, from: i)
+                    ensureCapacity(1)
+                    buffer[count] = 0x22
+                    count &+= 1
+                    return
+                }
+                buffer[dstPos] = b
+                dstPos &+= 1
+                i &+= 1
+            }
+            buffer[dstPos] = 0x22
+            count = dstPos &+ 1
+            return
+        }
+
+        count = dstPos
+        writeStringBody(src: src, len: len)
+        ensureCapacity(1)
+        buffer[count] = 0x22
+        count &+= 1
+    }
+
+    @inlinable @inline(__always)
+    mutating func writeStringBody(src: UnsafePointer<UInt8>, len: Int) {
         let escapeSlash = escapeSlashes
         var chunkStart = 0
         var i = 0
 
         while i < len {
-            // SWAR 8-byte fast scan when not escaping slashes.
             if !escapeSlash {
                 while i &+ 8 <= len {
                     let word = UnsafeRawPointer(src.advanced(by: i)).loadUnaligned(as: UInt64.self)
-                    let lowCtrl = (word &- 0x2020_2020_2020_2020) & ~word & 0x8080_8080_8080_8080
+                    let lowCtrl = (word &- 0x2020_2020_2020_2020) & ~word
                     let xQuote = word ^ 0x2222_2222_2222_2222
-                    let hasQuote = (xQuote &- 0x0101_0101_0101_0101) & ~xQuote & 0x8080_8080_8080_8080
+                    let hasQuote = (xQuote &- 0x0101_0101_0101_0101) & ~xQuote
                     let xSlash = word ^ 0x5C5C_5C5C_5C5C_5C5C
-                    let hasSlash = (xSlash &- 0x0101_0101_0101_0101) & ~xSlash & 0x8080_8080_8080_8080
-                    if (lowCtrl | hasQuote | hasSlash) != 0 {
-                        break
+                    let hasSlash = (xSlash &- 0x0101_0101_0101_0101) & ~xSlash
+                    let special = (lowCtrl | hasQuote | hasSlash) & 0x8080_8080_8080_8080
+                    if special == 0 {
+                        i &+= 8
+                        continue
                     }
-                    i &+= 8
+                    #if _endian(little)
+                    i &+= special.trailingZeroBitCount >> 3
+                    #endif
+                    break
                 }
             }
-
             while i < len {
                 let b = src[i]
                 if b >= 0x20 && b != 0x22 && b != 0x5C && (!escapeSlash || b != 0x2F) {
                     i &+= 1
                     continue
                 }
-                // Flush preceding plain span in one memcpy.
                 let plainLen = i &- chunkStart
                 if plainLen > 0 {
                     ensureCapacity(plainLen &+ 6)
@@ -338,105 +429,220 @@ public final class DirectJSONWriter {
                 } else {
                     ensureCapacity(6)
                 }
-
-                switch b {
-                case 0x22: // "
-                    buffer[count] = 0x5C; buffer[count &+ 1] = 0x22; count &+= 2
-                case 0x5C: // \
-                    buffer[count] = 0x5C; buffer[count &+ 1] = 0x5C; count &+= 2
-                case 0x2F: // /
-                    buffer[count] = 0x5C; buffer[count &+ 1] = 0x2F; count &+= 2
-                case 0x08: // \b
-                    buffer[count] = 0x5C; buffer[count &+ 1] = 0x62; count &+= 2
-                case 0x0C: // \f
-                    buffer[count] = 0x5C; buffer[count &+ 1] = 0x66; count &+= 2
-                case 0x0A: // \n
-                    buffer[count] = 0x5C; buffer[count &+ 1] = 0x6E; count &+= 2
-                case 0x0D: // \r
-                    buffer[count] = 0x5C; buffer[count &+ 1] = 0x72; count &+= 2
-                case 0x09: // \t
-                    buffer[count] = 0x5C; buffer[count &+ 1] = 0x74; count &+= 2
-                default:
-                    // Control character 0x00...0x1F -> \u00XX
-                    Self.hexTable.withUTF8Buffer { hex in
-                        buffer[count] = 0x5C
-                        buffer[count &+ 1] = 0x75
-                        buffer[count &+ 2] = 0x30
-                        buffer[count &+ 3] = 0x30
-                        buffer[count &+ 4] = hex[Int(b >> 4)]
-                        buffer[count &+ 5] = hex[Int(b & 0x0F)]
-                    }
-                    count &+= 6
-                }
+                writeEscapedByte(b)
                 i &+= 1
                 chunkStart = i
                 break
             }
         }
-
         let remLen = len &- chunkStart
         if remLen > 0 {
-            ensureCapacity(remLen &+ 1)
+            ensureCapacity(remLen)
             memcpy(buffer.advanced(by: count), src.advanced(by: chunkStart), remLen)
             count &+= remLen
-        } else {
-            ensureCapacity(1)
         }
-        buffer[count] = 0x22 // '"'
-        count &+= 1
     }
 
-    // MARK: - Direct JSONValue Serialization
+    @usableFromInline
+    @inline(never)
+    mutating func writeEscapedTail(src: UnsafePointer<UInt8>, len: Int, from start: Int) {
+        var i = start
+        while i < len {
+            let b = src[i]
+            if b >= 0x20 && b != 0x22 && b != 0x5C && (!escapeSlashes || b != 0x2F) {
+                ensureCapacity(1)
+                buffer[count] = b
+                count &+= 1
+            } else {
+                ensureCapacity(6)
+                writeEscapedByte(b)
+            }
+            i &+= 1
+        }
+    }
 
-    public func writeJSONValue(_ value: JSONValue, sortedKeys: Bool = false) throws {
+    @inlinable @inline(__always)
+    mutating func writeEscapedByte(_ b: UInt8) {
+        switch b {
+        case 0x22: buffer[count] = 0x5C; buffer[count &+ 1] = 0x22; count &+= 2
+        case 0x5C: buffer[count] = 0x5C; buffer[count &+ 1] = 0x5C; count &+= 2
+        case 0x2F: buffer[count] = 0x5C; buffer[count &+ 1] = 0x2F; count &+= 2
+        case 0x08: buffer[count] = 0x5C; buffer[count &+ 1] = 0x62; count &+= 2
+        case 0x0C: buffer[count] = 0x5C; buffer[count &+ 1] = 0x66; count &+= 2
+        case 0x0A: buffer[count] = 0x5C; buffer[count &+ 1] = 0x6E; count &+= 2
+        case 0x0D: buffer[count] = 0x5C; buffer[count &+ 1] = 0x72; count &+= 2
+        case 0x09: buffer[count] = 0x5C; buffer[count &+ 1] = 0x74; count &+= 2
+        default:
+            Self.hexTable.withUTF8Buffer { hex in
+                buffer[count] = 0x5C
+                buffer[count &+ 1] = 0x75
+                buffer[count &+ 2] = 0x30
+                buffer[count &+ 3] = 0x30
+                buffer[count &+ 4] = hex[Int(b >> 4)]
+                buffer[count &+ 5] = hex[Int(b & 0x0F)]
+            }
+            count &+= 6
+        }
+    }
+
+    @usableFromInline
+    mutating func writeJSONValue(_ value: JSONValue, sortedKeys: Bool = false) throws {
         switch value {
         case .null:
             writeNull()
         case .bool(let b):
             writeBool(b)
         case .number(let n):
-            try writeDouble(n)
+            guard n.isFinite else {
+                throw DirectJSONError.invalidNumber(offset: count)
+            }
+            writeFiniteDouble(n)
         case .string(let s):
             writeString(s)
         case .array(let arr):
-            writeByte(0x5B) // '['
+            writeByte(0x5B)
             var first = true
             for elem in arr {
                 if !first { writeByte(0x2C) }
                 first = false
                 try writeJSONValue(elem, sortedKeys: sortedKeys)
             }
-            writeByte(0x5D) // ']'
+            writeByte(0x5D)
         case .object(let dict):
-            writeByte(0x7B) // '{'
+            writeByte(0x7B)
             var first = true
             if sortedKeys {
                 for key in dict.keys.sorted() {
-                    if !first { writeByte(0x2C) }
+                    writeKeyElement(key, leadingComma: !first)
                     first = false
-                    writeString(key)
-                    writeByte(0x3A) // ':'
                     try writeJSONValue(dict[key]!, sortedKeys: true)
                 }
             } else {
                 for (key, val) in dict {
-                    if !first { writeByte(0x2C) }
+                    writeKeyElement(key, leadingComma: !first)
                     first = false
-                    writeString(key)
-                    writeByte(0x3A) // ':'
                     try writeJSONValue(val, sortedKeys: false)
                 }
             }
-            writeByte(0x7D) // '}'
+            writeByte(0x7D)
         }
+    }
+}
+
+// MARK: - Public DirectJSONWriter
+
+/// High-performance, pure-Swift UTF-8 JSON byte writer.
+///
+/// Writes directly into a single contiguous raw byte buffer using speculative
+/// short-string copying, SWAR 8-byte string escape scanning, two-digit table
+/// integer formatting, Ryu `Double` formatting, and zero-copy `Data` handoff.
+public final class DirectJSONWriter {
+    @usableFromInline var raw: RawJSONBuffer
+
+    public var escapeSlashes: Bool { raw.escapeSlashes }
+
+    public init(initialCapacity: Int = 4096, escapeSlashes: Bool = false) {
+        self.raw = RawJSONBuffer(initialCapacity: initialCapacity, escapeSlashes: escapeSlashes)
+    }
+
+    deinit {
+        raw.deallocate()
+    }
+
+    /// Ensures space for at least `additional` more bytes.
+    @inlinable @inline(__always)
+    public func ensureCapacity(_ additional: Int) {
+        raw.ensureCapacity(additional)
+    }
+
+    /// Consumes the internal buffer and returns a `Data` without copying.
+    /// Safe to reuse afterward: any subsequent write allocates a fresh buffer.
+    public func finishData() -> Data {
+        raw.finishData()
+    }
+
+    /// Copies the currently written bytes into a `Data` without consuming the buffer.
+    public func copyData() -> Data {
+        raw.copyData()
+    }
+
+    /// Resets the write cursor to zero while retaining the allocated buffer.
+    public func reset() {
+        raw.reset()
+    }
+
+    @inlinable @inline(__always)
+    public func writeByte(_ byte: UInt8) {
+        raw.writeByte(byte)
+    }
+
+    @inlinable @inline(__always)
+    public func writeRawASCII(_ literal: StaticString) {
+        raw.writeRawASCII(literal)
+    }
+
+    @inlinable @inline(__always)
+    public func writeNull() {
+        raw.writeNull()
+    }
+
+    @inlinable @inline(__always)
+    public func writeBool(_ value: Bool) {
+        raw.writeBool(value)
+    }
+
+    @inlinable @inline(__always)
+    public func writeInt64(_ value: Int64) {
+        raw.writeInt64(value)
+    }
+
+    @inlinable @inline(__always)
+    public func writeInt(_ value: Int) {
+        raw.writeInt(value)
+    }
+
+    @inlinable @inline(__always)
+    public func writeUInt64(_ value: UInt64) {
+        raw.writeUInt64(value)
+    }
+
+    @inlinable
+    public func writeDouble(_ value: Double) throws {
+        guard value.isFinite else {
+            throw DirectJSONError.invalidNumber(offset: raw.count)
+        }
+        raw.writeFiniteDouble(value)
+    }
+
+    @inlinable
+    public func writeFloat(_ value: Float) throws {
+        guard value.isFinite else {
+            throw DirectJSONError.invalidNumber(offset: raw.count)
+        }
+        raw.writeFiniteFloat(value)
+    }
+
+    @inlinable @inline(__always)
+    public func writeString(_ string: String) {
+        raw.writeString(string)
+    }
+
+    @inlinable @inline(__always)
+    public func writeStringUTF8(_ utf8: UnsafeBufferPointer<UInt8>) {
+        raw.writeStringUTF8(utf8)
+    }
+
+    public func writeJSONValue(_ value: JSONValue, sortedKeys: Bool = false) throws {
+        try raw.writeJSONValue(value, sortedKeys: sortedKeys)
     }
 }
 
 extension JSONValue {
     /// Serializes this `JSONValue` directly to UTF-8 JSON bytes without `JSONEncoder`.
     public func encodeDirect(sortedKeys: Bool = false, escapeSlashes: Bool = false) throws -> Data {
-        let writer = DirectJSONWriter(escapeSlashes: escapeSlashes)
-        try writer.writeJSONValue(self, sortedKeys: sortedKeys)
-        return writer.finishData()
+        var raw = RawJSONBuffer(initialCapacity: 512, escapeSlashes: escapeSlashes)
+        defer { raw.deallocate() }
+        try raw.writeJSONValue(self, sortedKeys: sortedKeys)
+        return raw.finishData()
     }
 }
