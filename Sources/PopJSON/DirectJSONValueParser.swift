@@ -199,6 +199,7 @@ public struct DirectJSONParser {
     @usableFromInline let bytes: UnsafePointer<UInt8>
     @usableFromInline let count: Int
     @usableFromInline let maxDepth: Int
+    @usableFromInline var firstKeyWins: Bool = false
     @usableFromInline var cursor: Int = 0
     @usableFromInline var scratch: [UInt8] = []
 
@@ -293,6 +294,54 @@ public struct DirectJSONParser {
                 throw DirectJSONError.typeMismatch(expected: "object")
             }
             return try parser.parseObjectMembers(tree, depth: 0)
+        }
+    }
+
+    @usableFromInline
+    static func parseFirstKeyWins<Tree: DirectJSONTree>(
+        _ tree: Tree.Type,
+        from data: Data,
+        maxDepth: Int = defaultMaxDepth
+    ) throws -> Tree {
+        try data.withUnsafeBytes { bytes in
+            try withRootParser(from: bytes, maxDepth: maxDepth) { parser in
+                parser.firstKeyWins = true
+                return try parser.parseValue(tree, depth: 0)
+            }
+        }
+    }
+
+    @usableFromInline
+    static func parseArrayFirstKeyWins<Tree: DirectJSONTree>(
+        _ tree: Tree.Type,
+        from data: Data,
+        maxDepth: Int = defaultMaxDepth
+    ) throws -> [Tree] {
+        try data.withUnsafeBytes { bytes in
+            try withRootParser(from: bytes, maxDepth: maxDepth) { parser in
+                guard parser.bytes[parser.cursor] == 0x5B else {
+                    throw DirectJSONError.typeMismatch(expected: "array")
+                }
+                parser.firstKeyWins = true
+                return try parser.parseArrayElements(tree, depth: 0)
+            }
+        }
+    }
+
+    @usableFromInline
+    static func parseObjectFirstKeyWins<Tree: DirectJSONTree>(
+        _ tree: Tree.Type,
+        from data: Data,
+        maxDepth: Int = defaultMaxDepth
+    ) throws -> [String: Tree] {
+        try data.withUnsafeBytes { bytes in
+            try withRootParser(from: bytes, maxDepth: maxDepth) { parser in
+                guard parser.bytes[parser.cursor] == 0x7B else {
+                    throw DirectJSONError.typeMismatch(expected: "object")
+                }
+                parser.firstKeyWins = true
+                return try parser.parseObjectMembers(tree, depth: 0)
+            }
         }
     }
 
@@ -851,7 +900,14 @@ public struct DirectJSONParser {
             cursor &+= 1
             skipWhitespace()
 
-            dict[key] = try parseValue(tree, depth: nextDepth)
+            let value = try parseValue(tree, depth: nextDepth)
+            if firstKeyWins {
+                if let existing = dict.updateValue(value, forKey: key) {
+                    dict[key] = existing
+                }
+            } else {
+                dict[key] = value
+            }
 
             skipWhitespace()
             guard cursor < count else {

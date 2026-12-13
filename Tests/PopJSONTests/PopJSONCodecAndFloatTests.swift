@@ -849,4 +849,171 @@ import Testing
         #expect(bigDict["key_1"] == 1)
         #expect(bigDict["key_511"] == 511)
     }
+
+    @Test("v1.1.3 review regressions: deep rollback, reopened count/overlap, superDecoder, JSONValue dict duplicates, wide objects")
+    func review113Regressions() throws {
+        // 1. Deep nesting rollback (>= 65 levels) for both objects and arrays, with and without prefix elements.
+        struct BadScore: Encodable { let score: Double }
+        enum RecoveryKey: String, CodingKey { case name, record }
+        struct DeepRecover: Encodable {
+            let wrappers: Int
+            let object: Bool
+            let prefix: Bool
+            func encode(to encoder: Encoder) throws {
+                if wrappers > 0 {
+                    var a = encoder.unkeyedContainer()
+                    try a.encode(DeepRecover(wrappers: wrappers - 1, object: object, prefix: prefix))
+                } else if object {
+                    var c = encoder.container(keyedBy: RecoveryKey.self)
+                    if prefix { try c.encode("ok", forKey: .name) }
+                    do { try c.encode(BadScore(score: .nan), forKey: .record) }
+                    catch { try c.encodeNil(forKey: .record) }
+                } else {
+                    var a = encoder.unkeyedContainer()
+                    if prefix { try a.encode(17) }
+                    let countBeforeFail = a.count
+                    do { try a.encode(BadScore(score: .nan)) }
+                    catch {
+                        // Failed encode must not advance count even at overflow depths.
+                        if a.count == countBeforeFail {
+                            try a.encodeNil()
+                        } else {
+                            try a.encode(-1)
+                        }
+                    }
+                }
+            }
+        }
+        for depth in [1, 63, 64, 65, 66, 100] {
+            for isObject in [false, true] {
+                for hasPrefix in [false, true] {
+                    let payload = DeepRecover(wrappers: depth - 1, object: isObject, prefix: hasPrefix)
+                    let ref = try JSONEncoder().encode(payload)
+                    let out = try PopJSONEncoder().encode(payload)
+                    let appleParsed = try? JSONSerialization.jsonObject(with: out)
+                    #expect(appleParsed != nil, "Invalid JSON at depth=\(depth) object=\(isObject) prefix=\(hasPrefix)")
+                    #expect(try JSONValue.decode(from: out) == JSONValue.decode(from: ref))
+                }
+            }
+        }
+
+        // 2. Reopened UnkeyedEncodingContainer.count persists across reopens (both inline and overflow depths).
+        struct ReopenedArrayCount: Encodable {
+            let wrappers: Int
+            func encode(to encoder: Encoder) throws {
+                if wrappers > 0 {
+                    var a = encoder.unkeyedContainer()
+                    try a.encode(ReopenedArrayCount(wrappers: wrappers - 1))
+                    return
+                }
+                do {
+                    var a = encoder.unkeyedContainer()
+                    try a.encode(100)
+                    try a.encode(200)
+                }
+                var b = encoder.unkeyedContainer()
+                let c0 = b.count
+                try b.encode(c0)
+                let c1 = b.count
+                try b.encode(c1)
+            }
+        }
+        for depth in [1, 65] {
+            let ref = try JSONEncoder().encode(ReopenedArrayCount(wrappers: depth - 1))
+            let out = try PopJSONEncoder().encode(ReopenedArrayCount(wrappers: depth - 1))
+            #expect(out == ref)
+        }
+
+        // 3. Reopened keyed container overlapping keys: last write wins without duplicate keys, and throwing override keeps prior value.
+        struct Named: Codable, Equatable { let name: String }
+        struct ComposedOverlap: Encodable {
+            func encode(to encoder: Encoder) throws {
+                try Named(name: "default").encode(to: encoder)
+                try Named(name: "final").encode(to: encoder)
+            }
+        }
+        let overlapRef = try JSONEncoder().encode(ComposedOverlap())
+        let overlapOut = try PopJSONEncoder().encode(ComposedOverlap())
+        #expect(try PopJSONDecoder().decode(Named.self, from: overlapOut) == Named(name: "final"))
+        #expect(try JSONDecoder().decode(Named.self, from: overlapOut) == Named(name: "final"))
+        #expect(try JSONValue.decode(from: overlapOut) == JSONValue.decode(from: overlapRef))
+
+        enum MultiKey: String, CodingKey { case first, middle, last, nested }
+        struct ComplexOverlap: Encodable {
+            func encode(to encoder: Encoder) throws {
+                do {
+                    var c = encoder.container(keyedBy: MultiKey.self)
+                    try c.encode("a, \"quoted\" \\", forKey: .first)
+                    try c.encode(1, forKey: .middle)
+                    try c.encode(true, forKey: .last)
+                    var n = c.nestedContainer(keyedBy: RecoveryKey.self, forKey: .nested)
+                    try n.encode("old", forKey: .name)
+                }
+                var c2 = encoder.container(keyedBy: MultiKey.self)
+                // Override middle key and nested container; throwing override on `first` must preserve old value.
+                try c2.encode(2, forKey: .middle)
+                var n2 = c2.nestedContainer(keyedBy: RecoveryKey.self, forKey: .nested)
+                try n2.encode("new", forKey: .name)
+                do { try c2.encode(BadScore(score: .nan), forKey: .first) } catch {}
+            }
+        }
+        let complexOut = try PopJSONEncoder().encode(ComplexOverlap())
+        let complexRef = try JSONEncoder().encode(ComplexOverlap())
+        #expect(try JSONValue.decode(from: complexOut) == JSONValue.decode(from: complexRef))
+        #expect(try PopJSONDecoder().decode([String: JSONValue].self, from: complexOut) == JSONDecoder().decode([String: JSONValue].self, from: complexRef))
+
+        // 4. superDecoder() and superDecoder(forKey:) missing key must decode as null, never fall back to subclass object.
+        struct InheritedModel: Decodable {
+            struct Parent: Decodable { let id: Int }
+            enum Key: String, CodingKey { case id, customParent }
+            let defaultSuperID: Int?
+            let keyedSuperID: Int?
+            let missingSingleIsNil: Bool
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: Key.self)
+                defaultSuperID = try? Parent(from: c.superDecoder()).id
+                keyedSuperID = try? Parent(from: c.superDecoder(forKey: .customParent)).id
+                missingSingleIsNil = try c.superDecoder(forKey: .customParent).singleValueContainer().decodeNil()
+            }
+        }
+        for raw in [
+            #"{"id":17}"#,
+            #"{"id":17,"super":null}"#,
+            #"{"id":17,"super":{"id":99}}"#,
+            #"{"id":17,"customParent":{"id":42}}"#,
+        ] {
+            let d = Data(raw.utf8)
+            let f = try JSONDecoder().decode(InheritedModel.self, from: d)
+            let p = try PopJSONDecoder().decode(InheritedModel.self, from: d)
+            let t = try JSONValueDecoder().decode(InheritedModel.self, from: JSONValue.decode(from: d))
+            #expect(p.defaultSuperID == f.defaultSuperID && p.defaultSuperID == t.defaultSuperID)
+            #expect(p.keyedSuperID == f.keyedSuperID && p.keyedSuperID == t.keyedSuperID)
+            #expect(p.missingSingleIsNil == f.missingSingleIsNil && p.missingSingleIsNil == t.missingSingleIsNil)
+        }
+
+        // 5. PopJSONDecoder.decode([String: JSONValue].self / JSONValue.self / [JSONValue].self) preserves first-occurrence policy.
+        let dupObj = Data(#"{"x":1,"nested":{"y":10,"y":20},"x":2}"#.utf8)
+        let dupArr = Data(#"[{"x":1,"x":2}]"#.utf8)
+        let popDec = PopJSONDecoder()
+        let fndDec = JSONDecoder()
+        #expect(try popDec.decode([String: JSONValue].self, from: dupObj) == fndDec.decode([String: JSONValue].self, from: dupObj))
+        #expect(try popDec.decode(JSONValue.self, from: dupObj) == fndDec.decode(JSONValue.self, from: dupObj))
+        #expect(try popDec.decode([JSONValue].self, from: dupArr) == fndDec.decode([JSONValue].self, from: dupArr))
+        struct WrapDict: Decodable, Equatable { let box: [String: JSONValue] }
+        let nestedDup = Data(#"{"box":{"x":1,"x":2}}"#.utf8)
+        #expect(try popDec.decode(WrapDict.self, from: nestedDup) == fndDec.decode(WrapDict.self, from: nestedDup))
+        // Direct JSONValue.decode retains last-write-wins (matching JSONSerialization).
+        #expect(try JSONValue.decode(from: dupObj)["x"] == .number(2))
+
+        // 6. Wide objects across threshold boundaries (16/17/32/64/65/96/512) with escaped duplicates and both ordered/reversed access.
+        struct RowX: Decodable { let x: Int }
+        for width in [2, 16, 17, 32, 63, 64, 65, 66, 96, 512] {
+            let filler = (0..<(width - 2)).map { "\"a\($0)\":\($0)" }
+            let raw = "{" + (["\"x\":1"] + filler + [#""\u0078":2"#]).joined(separator: ",") + "}"
+            let d = Data(raw.utf8)
+            #expect(try popDec.decode(RowX.self, from: d).x == 1)
+            #expect(try popDec.decode([String: Int].self, from: d)["x"] == 1)
+            #expect(try popDec.decode([String: JSONValue].self, from: d)["x"] == .number(1))
+        }
+    }
 }

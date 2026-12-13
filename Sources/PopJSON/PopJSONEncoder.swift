@@ -1,3 +1,10 @@
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 import Foundation
 
 /// High-performance, pure-Swift `Codable` JSON encoder that streams UTF-8 bytes
@@ -49,17 +56,22 @@ public struct PopJSONEncoder: Sendable {
 private struct PopJSONEncodingState {
     static let flagAwaitingValue: UInt8 = 1 << 0
     static let flagStructuralError: UInt8 = 1 << 1
+    static let flagHasReopened: UInt8 = 1 << 2
+    static let flagSlowScopeMask: UInt8 = flagAwaitingValue | flagStructuralError
 
     struct ScopeMeta {
         var generation: UInt32
         var startOffset: Int
+        var elementCount: Int
     }
 
     struct OverflowScope {
         var isObject: Bool
         var hasElements: Bool
+        var isReopened: Bool
         var generation: UInt32
         var startOffset: Int
+        var elementCount: Int
     }
 
     struct Checkpoint {
@@ -67,7 +79,11 @@ private struct PopJSONEncodingState {
         let scopeDepth: Int
         let scopeIsObject: UInt64
         let scopeHasElements: UInt64
+        let scopeReopened: UInt64
         let overflowCount: Int
+        let overflowReopenedCount: Int
+        let activeOverflowHadElements: Bool
+        let activeElementCount: Int
         let flags: UInt8
     }
 
@@ -79,10 +95,12 @@ private struct PopJSONEncodingState {
     var scopeDepth: Int = 0
     var scopeIsObject: UInt64 = 0
     var scopeHasElements: UInt64 = 0
+    var scopeReopened: UInt64 = 0
     let scopeMeta: UnsafeMutablePointer<ScopeMeta>
     var overflowScopes: UnsafeMutablePointer<OverflowScope>? = nil
     var overflowCount: Int = 0
     var overflowCap: Int = 0
+    var overflowReopenedCount: Int = 0
     var nextGeneration: UInt32 = 1
     var flags: UInt8 = 0
     var structuralErrorMessage: StaticString? = nil
@@ -106,6 +124,7 @@ private struct PopJSONEncodingState {
             overflowScopes = nil
             overflowCount = 0
             overflowCap = 0
+            overflowReopenedCount = 0
         }
     }
 
@@ -167,6 +186,34 @@ private struct PopJSONEncodingState {
     }
 
     @inline(__always)
+    private func isReopened(at depth: Int) -> Bool {
+        if depth < 64 {
+            return (scopeReopened & (UInt64(1) &<< depth)) != 0
+        }
+        return overflowScopes![depth &- 64].isReopened
+    }
+
+    @inline(__always)
+    func elementCount(at depth: Int, generation: UInt32) -> Int {
+        guard isActiveScope(depth: depth, generation: generation) else {
+            return 0
+        }
+        if depth < 64 {
+            return scopeMeta[depth].elementCount
+        }
+        return overflowScopes![depth &- 64].elementCount
+    }
+
+    @inline(__always)
+    mutating func incrementElementCount(at depth: Int) {
+        if depth < 64 {
+            scopeMeta[depth].elementCount &+= 1
+        } else {
+            overflowScopes![depth &- 64].elementCount &+= 1
+        }
+    }
+
+    @inline(__always)
     func isActiveScope(depth: Int, generation: UInt32) -> Bool {
         guard depth >= 0 && depth < scopeDepth && !hasStructuralError else {
             return false
@@ -209,9 +256,10 @@ private struct PopJSONEncodingState {
             let bit = UInt64(1) &<< d
             scopeIsObject |= bit
             scopeHasElements &= ~bit
-            scopeMeta[d] = ScopeMeta(generation: gen, startOffset: start)
+            scopeReopened &= ~bit
+            scopeMeta[d] = ScopeMeta(generation: gen, startOffset: start, elementCount: 0)
         } else {
-            appendOverflowScope(OverflowScope(isObject: true, hasElements: false, generation: gen, startOffset: start))
+            appendOverflowScope(OverflowScope(isObject: true, hasElements: false, isReopened: false, generation: gen, startOffset: start, elementCount: 0))
         }
         scopeDepth = d &+ 1
         return (d, gen)
@@ -228,9 +276,10 @@ private struct PopJSONEncodingState {
             let bit = UInt64(1) &<< d
             scopeIsObject &= ~bit
             scopeHasElements &= ~bit
-            scopeMeta[d] = ScopeMeta(generation: gen, startOffset: start)
+            scopeReopened &= ~bit
+            scopeMeta[d] = ScopeMeta(generation: gen, startOffset: start, elementCount: 0)
         } else {
-            appendOverflowScope(OverflowScope(isObject: false, hasElements: false, generation: gen, startOffset: start))
+            appendOverflowScope(OverflowScope(isObject: false, hasElements: false, isReopened: false, generation: gen, startOffset: start, elementCount: 0))
         }
         scopeDepth = d &+ 1
         return (d, gen)
@@ -238,7 +287,7 @@ private struct PopJSONEncodingState {
 
     @inline(__always)
     mutating func acquireObject(slotDepth: Int, slotByteOffset: Int) -> (depth: Int, generation: UInt32) {
-        if flags == 0 && scopeDepth == slotDepth && raw.count == slotByteOffset {
+        if (flags & Self.flagSlowScopeMask) == 0 && scopeDepth == slotDepth && raw.count == slotByteOffset {
             return openObject()
         }
         return acquireObjectSlow(slotDepth: slotDepth, slotByteOffset: slotByteOffset)
@@ -264,6 +313,16 @@ private struct PopJSONEncodingState {
                 raw.writeRawASCII("{}")
                 awaitingValue = false
             }
+            if slotDepth < 64 {
+                scopeReopened |= (UInt64(1) &<< slotDepth)
+            } else {
+                let idx = slotDepth &- 64
+                if !overflowScopes![idx].isReopened {
+                    overflowScopes![idx].isReopened = true
+                    overflowReopenedCount &+= 1
+                }
+            }
+            flags |= Self.flagHasReopened
             return (slotDepth, generation(at: slotDepth))
         }
         recordStructuralError("Cannot open a keyed container on a closed or conflicting encoder")
@@ -272,7 +331,7 @@ private struct PopJSONEncodingState {
 
     @inline(__always)
     mutating func acquireArray(slotDepth: Int, slotByteOffset: Int) -> (depth: Int, generation: UInt32) {
-        if flags == 0 && scopeDepth == slotDepth && raw.count == slotByteOffset {
+        if (flags & Self.flagSlowScopeMask) == 0 && scopeDepth == slotDepth && raw.count == slotByteOffset {
             return openArray()
         }
         return acquireArraySlow(slotDepth: slotDepth, slotByteOffset: slotByteOffset)
@@ -330,18 +389,27 @@ private struct PopJSONEncodingState {
             scopeDepth &-= 1
             let isObj: Bool
             if scopeDepth < 64 {
-                isObj = (scopeIsObject & (UInt64(1) &<< scopeDepth)) != 0
+                let bit = UInt64(1) &<< scopeDepth
+                isObj = (scopeIsObject & bit) != 0
+                scopeReopened &= ~bit
             } else {
                 overflowCount &-= 1
-                isObj = overflowScopes![overflowCount].isObject
+                let popped = overflowScopes![overflowCount]
+                isObj = popped.isObject
+                if popped.isReopened {
+                    overflowReopenedCount &-= 1
+                }
             }
             raw.writeByte(isObj ? 0x7D : 0x5D)
+        }
+        if (flags & Self.flagHasReopened) != 0 && scopeReopened == 0 && overflowReopenedCount == 0 {
+            flags &= ~Self.flagHasReopened
         }
     }
 
     @inline(__always)
     mutating func prepareActiveScope(depth: Int, generation: UInt32) throws {
-        if flags == 0 && scopeDepth == depth &+ 1 && depth >= 0 && depth < 64 && scopeMeta[depth].generation == generation {
+        if (flags & Self.flagSlowScopeMask) == 0 && scopeDepth == depth &+ 1 && depth >= 0 && depth < 64 && scopeMeta[depth].generation == generation {
             return
         }
         try prepareActiveScopeSlow(depth: depth, generation: generation)
@@ -376,9 +444,12 @@ private struct PopJSONEncodingState {
     }
 
     @inline(__always)
-    mutating func writeKeyedPrefixUnchecked(depth: Int, key: String) {
+    @discardableResult
+    mutating func writeKeyedPrefixUnchecked(depth: Int, key: String) -> Int {
+        let memberStart = raw.count
         let needComma = markElementWrittenUnchecked(at: depth)
         raw.writeKeyElement(key, leadingComma: needComma)
+        return memberStart
     }
 
     @inline(__always)
@@ -389,9 +460,10 @@ private struct PopJSONEncodingState {
     }
 
     @inline(__always)
-    mutating func prepareKeyedElement(depth: Int, generation: UInt32, key: String) throws {
+    @discardableResult
+    mutating func prepareKeyedElement(depth: Int, generation: UInt32, key: String) throws -> Int {
         try prepareActiveScope(depth: depth, generation: generation)
-        writeKeyedPrefixUnchecked(depth: depth, key: key)
+        return writeKeyedPrefixUnchecked(depth: depth, key: key)
     }
 
     @inline(__always)
@@ -401,27 +473,149 @@ private struct PopJSONEncodingState {
     }
 
     @inline(__always)
-    func checkpoint() -> Checkpoint {
-        Checkpoint(
+    mutating func finishKeyedElementIfReopened(depth: Int, newMemberStart: Int) {
+        if (flags & Self.flagHasReopened) != 0 {
+            deduplicateReopenedKeyIfNeeded(depth: depth, newMemberStart: newMemberStart)
+        }
+    }
+
+    private static func skipEncodedJSONString(in buf: UnsafePointer<UInt8>, from start: Int, limit: Int) -> Int {
+        var i = start &+ 1
+        while i < limit {
+            let b = buf[i]
+            if b == 0x22 { return i &+ 1 }
+            if b == 0x5C { i &+= 2; continue }
+            i &+= 1
+        }
+        return i
+    }
+
+    private static func skipEncodedJSONValue(in buf: UnsafePointer<UInt8>, from start: Int, limit: Int) -> Int {
+        guard start < limit else { return start }
+        let first = buf[start]
+        if first == 0x22 {
+            return skipEncodedJSONString(in: buf, from: start, limit: limit)
+        }
+        if first == 0x7B || first == 0x5B {
+            var depth = 1
+            var i = start &+ 1
+            while i < limit && depth > 0 {
+                let b = buf[i]
+                if b == 0x22 {
+                    i = skipEncodedJSONString(in: buf, from: i, limit: limit)
+                    continue
+                }
+                if b == 0x7B || b == 0x5B {
+                    depth &+= 1
+                } else if b == 0x7D || b == 0x5D {
+                    depth &-= 1
+                }
+                i &+= 1
+            }
+            return i
+        }
+        var i = start
+        while i < limit && buf[i] != 0x2C {
+            i &+= 1
+        }
+        return i
+    }
+
+    /// On reopened keyed objects, overwrites any earlier member with the same key
+    /// (matching Foundation's last-write-wins dictionary semantics) by excising the
+    /// prior member bytes in-place after the new member succeeds.
+    @inline(never)
+    private mutating func deduplicateReopenedKeyIfNeeded(depth: Int, newMemberStart: Int) {
+        guard depth >= 0 && depth < scopeDepth && isReopened(at: depth) else {
+            return
+        }
+        let scanStart = startOffset(at: depth) &+ 1
+        guard newMemberStart > scanStart else {
+            return
+        }
+        var curNewMemberStart = newMemberStart
+        var newKeyStart = curNewMemberStart &+ 1 // byte after ','
+        let newKeyEnd = Self.skipEncodedJSONString(in: raw.buffer, from: newKeyStart, limit: raw.count)
+        let newKeyLen = newKeyEnd &- newKeyStart
+
+        var pos = scanStart
+        while pos < curNewMemberStart {
+            let memberStart = pos
+            let keyEnd = Self.skipEncodedJSONString(in: raw.buffer, from: pos, limit: curNewMemberStart)
+            let kLen = keyEnd &- memberStart
+            let matches = (kLen == newKeyLen)
+                && memcmp(raw.buffer.advanced(by: memberStart), raw.buffer.advanced(by: newKeyStart), kLen) == 0
+            pos = keyEnd &+ 1 // skip ':'
+            pos = Self.skipEncodedJSONValue(in: raw.buffer, from: pos, limit: curNewMemberStart)
+            let removeEnd = pos &+ 1 // include trailing ',' (which is curNewMemberStart for the last prior member)
+            if matches {
+                let removed = removeEnd &- memberStart
+                let tailLen = raw.count &- removeEnd
+                if tailLen > 0 {
+                    memmove(raw.buffer.advanced(by: memberStart), raw.buffer.advanced(by: removeEnd), tailLen)
+                }
+                raw.count &-= removed
+                curNewMemberStart &-= removed
+                newKeyStart &-= removed
+                pos = memberStart
+            } else {
+                pos = removeEnd
+            }
+        }
+    }
+
+    @inline(__always)
+    func checkpoint(depth: Int) -> Checkpoint {
+        let activeOvHadElem: Bool
+        let activeElemCount: Int
+        if depth >= 0 && depth < scopeDepth {
+            if depth < 64 {
+                activeOvHadElem = false
+                activeElemCount = scopeMeta[depth].elementCount
+            } else {
+                let ov = overflowScopes![depth &- 64]
+                activeOvHadElem = ov.hasElements
+                activeElemCount = ov.elementCount
+            }
+        } else {
+            activeOvHadElem = false
+            activeElemCount = 0
+        }
+        return Checkpoint(
             rawCount: raw.count,
             scopeDepth: scopeDepth,
             scopeIsObject: scopeIsObject,
             scopeHasElements: scopeHasElements,
+            scopeReopened: scopeReopened,
             overflowCount: overflowCount,
+            overflowReopenedCount: overflowReopenedCount,
+            activeOverflowHadElements: activeOvHadElem,
+            activeElementCount: activeElemCount,
             flags: flags
         )
     }
 
     @inline(never)
-    mutating func rollback(to cp: Checkpoint) {
+    mutating func rollback(to cp: Checkpoint, depth: Int) {
         raw.count = cp.rawCount
         scopeDepth = cp.scopeDepth
         scopeIsObject = cp.scopeIsObject
         scopeHasElements = cp.scopeHasElements
+        scopeReopened = cp.scopeReopened
         overflowCount = cp.overflowCount
+        overflowReopenedCount = cp.overflowReopenedCount
         flags = cp.flags
         if !hasStructuralError {
             structuralErrorMessage = nil
+        }
+        if depth >= 0 && depth < cp.scopeDepth {
+            if depth < 64 {
+                scopeMeta[depth].elementCount = cp.activeElementCount
+            } else {
+                let idx = depth &- 64
+                overflowScopes![idx].hasElements = cp.activeOverflowHadElements
+                overflowScopes![idx].elementCount = cp.activeElementCount
+            }
         }
     }
 
@@ -722,92 +916,108 @@ private struct PopKeyedEncodingContainer<Key: CodingKey>: KeyedEncodingContainer
     var codingPath: [any CodingKey] { [] }
 
     mutating func encodeNil(forKey key: Key) throws {
-        try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
+        let start = try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
         state.pointee.raw.writeNull()
+        state.pointee.finishKeyedElementIfReopened(depth: depth, newMemberStart: start)
     }
 
     mutating func encode(_ value: Bool, forKey key: Key) throws {
-        try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
+        let start = try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
         state.pointee.raw.writeBool(value)
+        state.pointee.finishKeyedElementIfReopened(depth: depth, newMemberStart: start)
     }
 
     mutating func encode(_ value: String, forKey key: Key) throws {
-        try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
+        let start = try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
         state.pointee.raw.writeString(value)
+        state.pointee.finishKeyedElementIfReopened(depth: depth, newMemberStart: start)
     }
 
     mutating func encode(_ value: Double, forKey key: Key) throws {
         try state.pointee.checkFiniteDouble(value)
-        try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
+        let start = try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
         state.pointee.raw.writeFiniteDouble(value)
+        state.pointee.finishKeyedElementIfReopened(depth: depth, newMemberStart: start)
     }
 
     mutating func encode(_ value: Float, forKey key: Key) throws {
         try state.pointee.checkFiniteFloat(value)
-        try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
+        let start = try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
         state.pointee.raw.writeFiniteFloat(value)
+        state.pointee.finishKeyedElementIfReopened(depth: depth, newMemberStart: start)
     }
 
     mutating func encode(_ value: Int, forKey key: Key) throws {
-        try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
+        let start = try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
         state.pointee.raw.writeInt(value)
+        state.pointee.finishKeyedElementIfReopened(depth: depth, newMemberStart: start)
     }
 
     mutating func encode(_ value: Int8, forKey key: Key) throws {
-        try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
+        let start = try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
         state.pointee.raw.writeInt64(Int64(value))
+        state.pointee.finishKeyedElementIfReopened(depth: depth, newMemberStart: start)
     }
 
     mutating func encode(_ value: Int16, forKey key: Key) throws {
-        try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
+        let start = try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
         state.pointee.raw.writeInt64(Int64(value))
+        state.pointee.finishKeyedElementIfReopened(depth: depth, newMemberStart: start)
     }
 
     mutating func encode(_ value: Int32, forKey key: Key) throws {
-        try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
+        let start = try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
         state.pointee.raw.writeInt64(Int64(value))
+        state.pointee.finishKeyedElementIfReopened(depth: depth, newMemberStart: start)
     }
 
     mutating func encode(_ value: Int64, forKey key: Key) throws {
-        try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
+        let start = try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
         state.pointee.raw.writeInt64(value)
+        state.pointee.finishKeyedElementIfReopened(depth: depth, newMemberStart: start)
     }
 
     mutating func encode(_ value: UInt, forKey key: Key) throws {
-        try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
+        let start = try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
         state.pointee.raw.writeUInt64(UInt64(value))
+        state.pointee.finishKeyedElementIfReopened(depth: depth, newMemberStart: start)
     }
 
     mutating func encode(_ value: UInt8, forKey key: Key) throws {
-        try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
+        let start = try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
         state.pointee.raw.writeUInt64(UInt64(value))
+        state.pointee.finishKeyedElementIfReopened(depth: depth, newMemberStart: start)
     }
 
     mutating func encode(_ value: UInt16, forKey key: Key) throws {
-        try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
+        let start = try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
         state.pointee.raw.writeUInt64(UInt64(value))
+        state.pointee.finishKeyedElementIfReopened(depth: depth, newMemberStart: start)
     }
 
     mutating func encode(_ value: UInt32, forKey key: Key) throws {
-        try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
+        let start = try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
         state.pointee.raw.writeUInt64(UInt64(value))
+        state.pointee.finishKeyedElementIfReopened(depth: depth, newMemberStart: start)
     }
 
     mutating func encode(_ value: UInt64, forKey key: Key) throws {
-        try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
+        let start = try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
         state.pointee.raw.writeUInt64(value)
+        state.pointee.finishKeyedElementIfReopened(depth: depth, newMemberStart: start)
     }
 
     mutating func encode<T: Encodable>(_ value: T, forKey key: Key) throws {
         try state.pointee.prepareActiveScope(depth: depth, generation: generation)
-        let cp = state.pointee.checkpoint()
-        state.pointee.writeKeyedPrefixUnchecked(depth: depth, key: key.stringValue)
+        let cp = state.pointee.checkpoint(depth: depth)
+        let start = state.pointee.writeKeyedPrefixUnchecked(depth: depth, key: key.stringValue)
         do {
             try PopJSONEncodingState.encodeValue(value, state: state)
         } catch {
-            state.pointee.rollback(to: cp)
+            state.pointee.rollback(to: cp, depth: depth)
             throw error
         }
+        state.pointee.finishKeyedElementIfReopened(depth: depth, newMemberStart: start)
     }
 
     mutating func encodeIfPresent(_ value: Bool?, forKey key: Key) throws { if let value { try encode(value, forKey: key) } }
@@ -830,33 +1040,37 @@ private struct PopKeyedEncodingContainer<Key: CodingKey>: KeyedEncodingContainer
         keyedBy keyType: NestedKey.Type,
         forKey key: Key
     ) -> KeyedEncodingContainer<NestedKey> {
-        guard (try? state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)) != nil else {
+        guard let start = try? state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue) else {
             return KeyedEncodingContainer(PopKeyedEncodingContainer<NestedKey>(state: state, depth: -1, generation: 0))
         }
+        state.pointee.finishKeyedElementIfReopened(depth: depth, newMemberStart: start)
         let (nestedDepth, nestedGen) = state.pointee.openObject()
         return KeyedEncodingContainer(PopKeyedEncodingContainer<NestedKey>(state: state, depth: nestedDepth, generation: nestedGen))
     }
 
     mutating func nestedUnkeyedContainer(forKey key: Key) -> any UnkeyedEncodingContainer {
-        guard (try? state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)) != nil else {
+        guard let start = try? state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue) else {
             return PopUnkeyedEncodingContainer(state: state, depth: -1, generation: 0)
         }
+        state.pointee.finishKeyedElementIfReopened(depth: depth, newMemberStart: start)
         let (nestedDepth, nestedGen) = state.pointee.openArray()
         return PopUnkeyedEncodingContainer(state: state, depth: nestedDepth, generation: nestedGen)
     }
 
     mutating func superEncoder() -> any Encoder {
-        guard (try? state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: "super")) != nil else {
+        guard let start = try? state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: "super") else {
             return PopSinglePassEncoder(state: state, slotDepth: -1, slotByteOffset: -1)
         }
+        state.pointee.finishKeyedElementIfReopened(depth: depth, newMemberStart: start)
         state.pointee.awaitingValue = true
         return PopSinglePassEncoder(state: state, slotDepth: state.pointee.scopeDepth, slotByteOffset: state.pointee.raw.count)
     }
 
     mutating func superEncoder(forKey key: Key) -> any Encoder {
-        guard (try? state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)) != nil else {
+        guard let start = try? state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue) else {
             return PopSinglePassEncoder(state: state, slotDepth: -1, slotByteOffset: -1)
         }
+        state.pointee.finishKeyedElementIfReopened(depth: depth, newMemberStart: start)
         state.pointee.awaitingValue = true
         return PopSinglePassEncoder(state: state, slotDepth: state.pointee.scopeDepth, slotByteOffset: state.pointee.raw.count)
     }
@@ -866,45 +1080,45 @@ private struct PopUnkeyedEncodingContainer: UnkeyedEncodingContainer {
     let state: UnsafeMutablePointer<PopJSONEncodingState>
     let depth: Int
     let generation: UInt32
-    var count: Int = 0
+    var count: Int { state.pointee.elementCount(at: depth, generation: generation) }
     var codingPath: [any CodingKey] { [] }
 
-    mutating func encodeNil() throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeNull(); count &+= 1 }
-    mutating func encode(_ value: Bool) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeBool(value); count &+= 1 }
-    mutating func encode(_ value: String) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeString(value); count &+= 1 }
+    mutating func encodeNil() throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeNull(); state.pointee.incrementElementCount(at: depth) }
+    mutating func encode(_ value: Bool) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeBool(value); state.pointee.incrementElementCount(at: depth) }
+    mutating func encode(_ value: String) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeString(value); state.pointee.incrementElementCount(at: depth) }
     mutating func encode(_ value: Double) throws {
         try state.pointee.checkFiniteDouble(value)
         try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation)
         state.pointee.raw.writeFiniteDouble(value)
-        count &+= 1
+        state.pointee.incrementElementCount(at: depth)
     }
     mutating func encode(_ value: Float) throws {
         try state.pointee.checkFiniteFloat(value)
         try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation)
         state.pointee.raw.writeFiniteFloat(value)
-        count &+= 1
+        state.pointee.incrementElementCount(at: depth)
     }
-    mutating func encode(_ value: Int) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeInt(value); count &+= 1 }
-    mutating func encode(_ value: Int8) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeInt64(Int64(value)); count &+= 1 }
-    mutating func encode(_ value: Int16) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeInt64(Int64(value)); count &+= 1 }
-    mutating func encode(_ value: Int32) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeInt64(Int64(value)); count &+= 1 }
-    mutating func encode(_ value: Int64) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeInt64(value); count &+= 1 }
-    mutating func encode(_ value: UInt) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeUInt64(UInt64(value)); count &+= 1 }
-    mutating func encode(_ value: UInt8) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeUInt64(UInt64(value)); count &+= 1 }
-    mutating func encode(_ value: UInt16) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeUInt64(UInt64(value)); count &+= 1 }
-    mutating func encode(_ value: UInt32) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeUInt64(UInt64(value)); count &+= 1 }
-    mutating func encode(_ value: UInt64) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeUInt64(value); count &+= 1 }
+    mutating func encode(_ value: Int) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeInt(value); state.pointee.incrementElementCount(at: depth) }
+    mutating func encode(_ value: Int8) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeInt64(Int64(value)); state.pointee.incrementElementCount(at: depth) }
+    mutating func encode(_ value: Int16) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeInt64(Int64(value)); state.pointee.incrementElementCount(at: depth) }
+    mutating func encode(_ value: Int32) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeInt64(Int64(value)); state.pointee.incrementElementCount(at: depth) }
+    mutating func encode(_ value: Int64) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeInt64(value); state.pointee.incrementElementCount(at: depth) }
+    mutating func encode(_ value: UInt) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeUInt64(UInt64(value)); state.pointee.incrementElementCount(at: depth) }
+    mutating func encode(_ value: UInt8) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeUInt64(UInt64(value)); state.pointee.incrementElementCount(at: depth) }
+    mutating func encode(_ value: UInt16) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeUInt64(UInt64(value)); state.pointee.incrementElementCount(at: depth) }
+    mutating func encode(_ value: UInt32) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeUInt64(UInt64(value)); state.pointee.incrementElementCount(at: depth) }
+    mutating func encode(_ value: UInt64) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeUInt64(value); state.pointee.incrementElementCount(at: depth) }
     mutating func encode<T: Encodable>(_ value: T) throws {
         try state.pointee.prepareActiveScope(depth: depth, generation: generation)
-        let cp = state.pointee.checkpoint()
+        let cp = state.pointee.checkpoint(depth: depth)
         state.pointee.writeUnkeyedPrefixUnchecked(depth: depth)
         do {
             try PopJSONEncodingState.encodeValue(value, state: state)
         } catch {
-            state.pointee.rollback(to: cp)
+            state.pointee.rollback(to: cp, depth: depth)
             throw error
         }
-        count &+= 1
+        state.pointee.incrementElementCount(at: depth)
     }
 
     mutating func nestedContainer<NestedKey: CodingKey>(
@@ -913,7 +1127,7 @@ private struct PopUnkeyedEncodingContainer: UnkeyedEncodingContainer {
         guard (try? state.pointee.prepareUnkeyedElement(depth: depth, generation: generation)) != nil else {
             return KeyedEncodingContainer(PopKeyedEncodingContainer<NestedKey>(state: state, depth: -1, generation: 0))
         }
-        count &+= 1
+        state.pointee.incrementElementCount(at: depth)
         let (nestedDepth, nestedGen) = state.pointee.openObject()
         return KeyedEncodingContainer(PopKeyedEncodingContainer<NestedKey>(state: state, depth: nestedDepth, generation: nestedGen))
     }
@@ -922,7 +1136,7 @@ private struct PopUnkeyedEncodingContainer: UnkeyedEncodingContainer {
         guard (try? state.pointee.prepareUnkeyedElement(depth: depth, generation: generation)) != nil else {
             return PopUnkeyedEncodingContainer(state: state, depth: -1, generation: 0)
         }
-        count &+= 1
+        state.pointee.incrementElementCount(at: depth)
         let (nestedDepth, nestedGen) = state.pointee.openArray()
         return PopUnkeyedEncodingContainer(state: state, depth: nestedDepth, generation: nestedGen)
     }
@@ -931,7 +1145,7 @@ private struct PopUnkeyedEncodingContainer: UnkeyedEncodingContainer {
         guard (try? state.pointee.prepareUnkeyedElement(depth: depth, generation: generation)) != nil else {
             return PopSinglePassEncoder(state: state, slotDepth: -1, slotByteOffset: -1)
         }
-        count &+= 1
+        state.pointee.incrementElementCount(at: depth)
         state.pointee.awaitingValue = true
         return PopSinglePassEncoder(state: state, slotDepth: state.pointee.scopeDepth, slotByteOffset: state.pointee.raw.count)
     }
@@ -970,12 +1184,12 @@ private struct PopSingleValueEncodingContainer: SingleValueEncodingContainer {
     mutating func encode(_ value: UInt64) throws { try state.pointee.checkSingleValueSlot(slotDepth: slotDepth, slotByteOffset: slotByteOffset); state.pointee.awaitingValue = false; state.pointee.raw.writeUInt64(value) }
     mutating func encode<T: Encodable>(_ value: T) throws {
         try state.pointee.checkSingleValueSlot(slotDepth: slotDepth, slotByteOffset: slotByteOffset)
-        let cp = state.pointee.checkpoint()
+        let cp = state.pointee.checkpoint(depth: -1)
         state.pointee.awaitingValue = false
         do {
             try PopJSONEncodingState.encodeValue(value, state: state)
         } catch {
-            state.pointee.rollback(to: cp)
+            state.pointee.rollback(to: cp, depth: -1)
             throw error
         }
     }

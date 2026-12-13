@@ -32,13 +32,13 @@ public struct PopJSONDecoder: Sendable {
 
     public func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
         if type == JSONValue.self {
-            return try DirectJSONParser.parse(JSONValue.self, from: data, maxDepth: maxDepth) as! T
+            return try DirectJSONParser.parseFirstKeyWins(JSONValue.self, from: data, maxDepth: maxDepth) as! T
         }
         if type == [JSONValue].self {
-            return try DirectJSONParser.parseArray(JSONValue.self, from: data, maxDepth: maxDepth) as! T
+            return try DirectJSONParser.parseArrayFirstKeyWins(JSONValue.self, from: data, maxDepth: maxDepth) as! T
         }
         if type == [String: JSONValue].self {
-            return try DirectJSONParser.parseObject(JSONValue.self, from: data, maxDepth: maxDepth) as! T
+            return try DirectJSONParser.parseObjectFirstKeyWins(JSONValue.self, from: data, maxDepth: maxDepth) as! T
         }
         guard data.count < Int(Int32.max) else {
             throw DecodingError.dataCorrupted(
@@ -50,8 +50,8 @@ public struct PopJSONDecoder: Sendable {
                 throw DirectJSONError.emptyInput
             }
             let bytes = rawBase.assumingMemoryBound(to: UInt8.self)
-            return try withUnsafeTemporaryAllocation(of: Int.self, capacity: 32) { hintsBuf in
-                let hintsPtr = hintsBuf.baseAddress!
+            return try withUnsafeTemporaryAllocation(of: KeyedLookupSlot.self, capacity: JSONTape.inlineSlotCount) { slotsBuf in
+                let slotsPtr = slotsBuf.baseAddress!
                 if raw.count <= 256 {
                     let cap = max(16, raw.count)
                     return try withUnsafeTemporaryAllocation(of: TapeEntry.self, capacity: cap) { stackEntries in
@@ -61,7 +61,7 @@ public struct PopJSONDecoder: Sendable {
                             initialEntries: stackEntries.baseAddress!,
                             initialCapacity: cap,
                             ownsInitialEntries: false,
-                            inlineHints: hintsPtr,
+                            inlineSlots: slotsPtr,
                             type: type
                         )
                     }
@@ -77,7 +77,7 @@ public struct PopJSONDecoder: Sendable {
                         initialEntries: heapEntries,
                         initialCapacity: cap,
                         ownsInitialEntries: true,
-                        inlineHints: hintsPtr,
+                        inlineSlots: slotsPtr,
                         type: type
                     )
                 }
@@ -92,7 +92,7 @@ public struct PopJSONDecoder: Sendable {
         initialEntries: UnsafeMutablePointer<TapeEntry>,
         initialCapacity: Int,
         ownsInitialEntries: Bool,
-        inlineHints: UnsafeMutablePointer<Int>,
+        inlineSlots: UnsafeMutablePointer<KeyedLookupSlot>,
         type: T.Type
     ) throws -> T {
         var tape = try JSONTape.build(
@@ -101,7 +101,7 @@ public struct PopJSONDecoder: Sendable {
             initialEntries: initialEntries,
             initialCapacity: initialCapacity,
             ownsInitialEntries: ownsInitialEntries,
-            inlineHints: inlineHints,
+            inlineSlots: inlineSlots,
             maxDepth: maxDepth
         )
         defer { tape.deallocate() }
@@ -190,24 +190,34 @@ private func hashUTF8Bytes(_ ptr: UnsafePointer<UInt8>?, count: Int) -> UInt64 {
 
 // MARK: - Stack-Hosted Raw Backing Tape (Zero ARC / Zero Exclusivity / Zero Bounds Checks)
 
+private struct KeyedLookupSlot {
+    var objectIndex: Int = -1
+    var hint: Int = 0
+    var linearSteps: Int = 0
+    var keyTable: UnsafeMutablePointer<Int32>? = nil
+    var keyTableCap: Int = 0
+    var keyTableMask: Int = 0
+    var tableBuilt: Bool = false
+    var hasDuplicates: Bool = false
+}
+
 private struct JSONTape {
-    static let inlineHintCount = 32
-    static let smallObjectKeyThreshold = 64
+    static let inlineSlotCount = 32
+    static let smallObjectKeyThreshold = 16
+    static let lazyHashStepBudget = 20
 
     let base: UnsafePointer<UInt8>
     let byteCount: Int
     let entries: UnsafeMutablePointer<TapeEntry>
     let entryCount: Int
     let ownsEntries: Bool
-    let inlineHints: UnsafeMutablePointer<Int>
+    let inlineSlots: UnsafeMutablePointer<KeyedLookupSlot>
     let maxDepth: Int
-    var overflowHints: UnsafeMutablePointer<Int>? = nil
-    var overflowHintsCapacity: Int = 0
+    var inlineSlotsInitialized: UInt32 = 0
+    var overflowSlots: UnsafeMutablePointer<KeyedLookupSlot>? = nil
+    var overflowSlotsCapacity: Int = 0
     private var dynamicScratch: UnsafeMutablePointer<UInt8>? = nil
     private var dynamicScratchCap: Int = 0
-    private var keyTableList: UnsafeMutablePointer<UnsafeMutablePointer<Int32>>? = nil
-    private var keyTableCount: Int = 0
-    private var keyTableCap: Int = 0
 
     init(
         base: UnsafePointer<UInt8>,
@@ -215,7 +225,7 @@ private struct JSONTape {
         entries: UnsafeMutablePointer<TapeEntry>,
         entryCount: Int,
         ownsEntries: Bool,
-        inlineHints: UnsafeMutablePointer<Int>,
+        inlineSlots: UnsafeMutablePointer<KeyedLookupSlot>,
         maxDepth: Int
     ) {
         self.base = base
@@ -223,7 +233,7 @@ private struct JSONTape {
         self.entries = entries
         self.entryCount = entryCount
         self.ownsEntries = ownsEntries
-        self.inlineHints = inlineHints
+        self.inlineSlots = inlineSlots
         self.maxDepth = maxDepth
     }
 
@@ -231,87 +241,114 @@ private struct JSONTape {
         if ownsEntries {
             free(entries)
         }
-        if let ov = overflowHints {
+        var mask = inlineSlotsInitialized
+        while mask != 0 {
+            let bit = mask.trailingZeroBitCount
+            mask &= mask &- 1
+            if let t = inlineSlots[bit].keyTable {
+                free(t)
+                inlineSlots[bit].keyTable = nil
+            }
+        }
+        inlineSlotsInitialized = 0
+        if let ov = overflowSlots {
+            for i in 0..<overflowSlotsCapacity {
+                if let t = ov[i].keyTable {
+                    free(t)
+                }
+            }
             ov.deallocate()
-            overflowHints = nil
+            overflowSlots = nil
+            overflowSlotsCapacity = 0
         }
         if let dyn = dynamicScratch {
             free(dyn)
             dynamicScratch = nil
         }
-        if let list = keyTableList {
-            for i in 0..<keyTableCount {
-                free(list[i])
+    }
+
+    @inline(__always)
+    mutating func lookupSlotPointer(forDepth depth: Int) -> UnsafeMutablePointer<KeyedLookupSlot> {
+        if depth < Self.inlineSlotCount {
+            let bit = UInt32(1) &<< depth
+            let ptr = inlineSlots.advanced(by: depth)
+            if (inlineSlotsInitialized & bit) == 0 {
+                ptr.initialize(to: KeyedLookupSlot())
+                inlineSlotsInitialized |= bit
             }
-            free(list)
-            keyTableList = nil
-            keyTableCount = 0
-            keyTableCap = 0
+            return ptr
         }
+        return overflowSlotPointer(forDepth: depth)
     }
 
     @inline(never)
-    private mutating func registerKeyTable(_ table: UnsafeMutablePointer<Int32>) {
-        if keyTableCount == keyTableCap {
-            let newCap = max(4, keyTableCap &* 2)
-            let bytes = newCap &* MemoryLayout<UnsafeMutablePointer<Int32>>.stride
-            let raw: UnsafeMutableRawPointer?
-            if let existing = keyTableList {
-                raw = realloc(existing, bytes)
-            } else {
-                raw = malloc(bytes)
-            }
-            guard let raw else { fatalError("JSONTape key table list allocation failed") }
-            keyTableList = raw.assumingMemoryBound(to: UnsafeMutablePointer<Int32>.self)
-            keyTableCap = newCap
+    private mutating func overflowSlotPointer(forDepth depth: Int) -> UnsafeMutablePointer<KeyedLookupSlot> {
+        if overflowSlots == nil {
+            let cap = max(64, maxDepth &+ 4)
+            let ptr = UnsafeMutablePointer<KeyedLookupSlot>.allocate(capacity: cap)
+            ptr.initialize(repeating: KeyedLookupSlot(), count: cap)
+            overflowSlots = ptr
+            overflowSlotsCapacity = cap
         }
-        keyTableList![keyTableCount] = table
-        keyTableCount &+= 1
+        let clamped = depth < overflowSlotsCapacity ? depth : (overflowSlotsCapacity &- 1)
+        return overflowSlots!.advanced(by: clamped)
     }
 
     @inline(never)
     mutating func buildKeyTable(
+        into slotPtr: UnsafeMutablePointer<KeyedLookupSlot>,
         objectIndex: Int,
         endIndex: Int,
         memberCount: Int
-    ) -> (table: UnsafeMutablePointer<Int32>, mask: Int, hadDuplicates: Bool) {
-        var tableSize = 64
-        let minSlots = max(64, memberCount &* 2)
+    ) {
+        var tableSize = 32
+        let minSlots = max(32, memberCount &* 2)
         while tableSize < minSlots {
             let (doubled, ov) = tableSize.multipliedReportingOverflow(by: 2)
             if ov { fatalError("JSONTape key table size overflow") }
             tableSize = doubled
         }
         let (byteSize, ov) = tableSize.multipliedReportingOverflow(by: MemoryLayout<Int32>.stride)
-        guard !ov, let raw = malloc(byteSize) else {
-            fatalError("JSONTape key table allocation failed")
+        guard !ov else { fatalError("JSONTape key table size overflow") }
+
+        let table: UnsafeMutablePointer<Int32>
+        if let existing = slotPtr.pointee.keyTable, slotPtr.pointee.keyTableCap >= tableSize {
+            table = existing
+        } else {
+            let raw: UnsafeMutableRawPointer?
+            if let existing = slotPtr.pointee.keyTable {
+                raw = realloc(existing, byteSize)
+            } else {
+                raw = malloc(byteSize)
+            }
+            guard let raw else { fatalError("JSONTape key table allocation failed") }
+            table = raw.assumingMemoryBound(to: Int32.self)
+            slotPtr.pointee.keyTable = table
+            slotPtr.pointee.keyTableCap = tableSize
         }
-        memset(raw, 0xFF, byteSize)
-        let table = raw.assumingMemoryBound(to: Int32.self)
-        registerKeyTable(table)
+        memset(table, 0xFF, byteSize)
         let mask = tableSize &- 1
         var hadDuplicates = false
 
         var cur = objectIndex &+ 1
         while cur < endIndex {
             let entry = entries[cur]
-            let hash: UInt64
             if entry.flags == 0 {
                 let len = Int(entry.b)
                 let ptr = len > 0 ? base.advanced(by: Int(entry.a)) : nil
-                hash = hashUTF8Bytes(ptr, count: len)
-                var slot = Int(truncatingIfNeeded: hash) & mask
+                let hash = hashUTF8Bytes(ptr, count: len)
+                var bucket = Int(truncatingIfNeeded: hash) & mask
                 while true {
-                    let existing = Int(table[slot])
+                    let existing = Int(table[bucket])
                     if existing < 0 {
-                        table[slot] = Int32(cur)
+                        table[bucket] = Int32(cur)
                         break
                     }
                     if keyEquals(at: existing, utf8Base: ptr, length: len, length32: entry.b, aux: entry.aux) {
                         hadDuplicates = true
                         break
                     }
-                    slot = (slot &+ 1) & mask
+                    bucket = (bucket &+ 1) & mask
                 }
             } else if var decoded = try? decodeEscapedString(start: Int(entry.a), length: Int(entry.b)) {
                 decoded.withUTF8 { utf8 in
@@ -321,45 +358,26 @@ private struct JSONTape {
                     let aux = len > 0 ? (UInt16(first) | (UInt16(last) &<< 8)) : 0
                     let len32 = Int32(len)
                     let utf8Base = utf8.baseAddress
-                    var slot = Int(truncatingIfNeeded: hashUTF8Bytes(utf8Base, count: len)) & mask
+                    var bucket = Int(truncatingIfNeeded: hashUTF8Bytes(utf8Base, count: len)) & mask
                     while true {
-                        let existing = Int(table[slot])
+                        let existing = Int(table[bucket])
                         if existing < 0 {
-                            table[slot] = Int32(cur)
+                            table[bucket] = Int32(cur)
                             break
                         }
                         if keyEquals(at: existing, utf8Base: utf8Base, length: len, length32: len32, aux: aux) {
                             hadDuplicates = true
                             break
                         }
-                        slot = (slot &+ 1) & mask
+                        bucket = (bucket &+ 1) & mask
                     }
                 }
             }
             cur = nextIndex(after: cur &+ 1)
         }
-        return (table, mask, hadDuplicates)
-    }
-
-    @inline(__always)
-    mutating func hintPointer(forDepth depth: Int) -> UnsafeMutablePointer<Int> {
-        if depth < Self.inlineHintCount {
-            return inlineHints.advanced(by: depth)
-        }
-        return overflowHintPointer(forDepth: depth)
-    }
-
-    @inline(never)
-    private mutating func overflowHintPointer(forDepth depth: Int) -> UnsafeMutablePointer<Int> {
-        if overflowHints == nil {
-            let cap = max(64, maxDepth &+ 4)
-            let ptr = UnsafeMutablePointer<Int>.allocate(capacity: cap)
-            ptr.initialize(repeating: 0, count: cap)
-            overflowHints = ptr
-            overflowHintsCapacity = cap
-        }
-        let clamped = depth < overflowHintsCapacity ? depth : (overflowHintsCapacity &- 1)
-        return overflowHints!.advanced(by: clamped)
+        slotPtr.pointee.keyTableMask = mask
+        slotPtr.pointee.hasDuplicates = hadDuplicates
+        slotPtr.pointee.tableBuilt = true
     }
 
     @inline(__always)
@@ -767,7 +785,10 @@ private struct JSONTape {
             while cur < endIndex {
                 let key = try decodeString(at: cur)
                 let valIdx = cur &+ 1
-                dict[key] = try decodeJSONValue(at: valIdx)
+                let val = try decodeJSONValue(at: valIdx)
+                if let existing = dict.updateValue(val, forKey: key) {
+                    dict[key] = existing
+                }
                 cur = nextIndex(after: valIdx)
             }
             return .object(dict)
@@ -783,7 +804,7 @@ private struct JSONTape {
         initialEntries: UnsafeMutablePointer<TapeEntry>,
         initialCapacity: Int,
         ownsInitialEntries: Bool,
-        inlineHints: UnsafeMutablePointer<Int>,
+        inlineSlots: UnsafeMutablePointer<KeyedLookupSlot>,
         maxDepth: Int
     ) throws -> JSONTape {
         var builder = TapeBuilder(
@@ -816,7 +837,7 @@ private struct JSONTape {
             entries: builder.entries,
             entryCount: builder.entryCount,
             ownsEntries: builder.ownsEntries,
-            inlineHints: inlineHints,
+            inlineSlots: inlineSlots,
             maxDepth: maxDepth
         )
     }
@@ -1113,38 +1134,28 @@ private struct PopTapeDecoder: Decoder {
             )
         }
         let memberCount = Int(entry.a)
-        let hintPtr: UnsafeMutablePointer<Int>?
-        let keyTable: UnsafeMutablePointer<Int32>?
-        let keyTableMask: Int
-        let hasDuplicates: Bool
+        let lookupSlot: UnsafeMutablePointer<KeyedLookupSlot>?
         if memberCount > JSONTape.smallObjectKeyThreshold {
-            let hp = tape.pointee.hintPointer(forDepth: depth)
-            hp.pointee = index &+ 1
-            let built = tape.pointee.buildKeyTable(
-                objectIndex: index,
-                endIndex: Int(entry.b),
-                memberCount: memberCount
-            )
-            hintPtr = hp
-            keyTable = built.table
-            keyTableMask = built.mask
-            hasDuplicates = built.hadDuplicates
+            let slot = tape.pointee.lookupSlotPointer(forDepth: depth)
+            if slot.pointee.objectIndex != index {
+                slot.pointee.objectIndex = index
+                slot.pointee.hint = index &+ 1
+                slot.pointee.linearSteps = 0
+                slot.pointee.tableBuilt = false
+                slot.pointee.hasDuplicates = false
+            }
+            lookupSlot = slot
         } else {
-            hintPtr = nil
-            keyTable = nil
-            keyTableMask = 0
-            hasDuplicates = false
+            lookupSlot = nil
         }
         return KeyedDecodingContainer(PopTapeKeyedDecodingContainer<Key>(
             tape: tape,
             objectIndex: index,
             endIndex: Int(entry.b),
+            memberCount: memberCount,
             bloom: entry.aux,
             depth: depth,
-            hintPtr: hintPtr,
-            keyTable: keyTable,
-            keyTableMask: keyTableMask,
-            hasDuplicates: hasDuplicates,
+            lookupSlot: lookupSlot,
             dateStrategy: dateStrategy,
             dataStrategy: dataStrategy
         ))
@@ -1419,7 +1430,10 @@ private struct PopTapeDecoder: Decoder {
         while cur < end {
             let k = try tape.pointee.decodeString(at: cur)
             let vIdx = cur &+ 1
-            out[k] = try tape.pointee.decodeJSONValue(at: vIdx)
+            let val = try tape.pointee.decodeJSONValue(at: vIdx)
+            if let existing = out.updateValue(val, forKey: k) {
+                out[k] = existing
+            }
             cur = tape.pointee.nextIndex(after: vIdx)
         }
         return out
@@ -1430,20 +1444,31 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
     let tape: UnsafeMutablePointer<JSONTape>
     let objectIndex: Int
     let endIndex: Int
+    let memberCount: Int
     let bloom: UInt16
     let depth: Int
-    let hintPtr: UnsafeMutablePointer<Int>?
-    let keyTable: UnsafeMutablePointer<Int32>?
-    let keyTableMask: Int
-    let hasDuplicates: Bool
+    let lookupSlot: UnsafeMutablePointer<KeyedLookupSlot>?
     let dateStrategy: PopJSONDecoder.DateDecodingStrategy
     let dataStrategy: PopJSONDecoder.DataDecodingStrategy
     var codingPath: [any CodingKey] { [] }
 
     var allKeys: [Key] {
         var keys: [Key] = []
-        keys.reserveCapacity(Int(tape.pointee.entries[objectIndex].a))
-        let needDedup = keyTable == nil || hasDuplicates
+        keys.reserveCapacity(memberCount)
+        let needDedup: Bool
+        if let slot = lookupSlot, slot.pointee.objectIndex == objectIndex {
+            if !slot.pointee.tableBuilt {
+                tape.pointee.buildKeyTable(
+                    into: slot,
+                    objectIndex: objectIndex,
+                    endIndex: endIndex,
+                    memberCount: memberCount
+                )
+            }
+            needDedup = slot.pointee.hasDuplicates
+        } else {
+            needDedup = true
+        }
         var cur = objectIndex &+ 1
         while cur < endIndex {
             if let name = try? tape.pointee.decodeString(at: cur), let k = Key(stringValue: name) {
@@ -1457,35 +1482,78 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
     }
 
     @inline(never)
-    private func findValueIndexHashed(
-        table: UnsafeMutablePointer<Int32>,
+    private func findValueIndexWide(
+        slot: UnsafeMutablePointer<KeyedLookupSlot>,
         utf8Base: UnsafePointer<UInt8>?,
         length len: Int,
         length32 len32: Int32,
         aux: UInt16
     ) -> Int? {
         let firstKeyIdx = objectIndex &+ 1
-        if !hasDuplicates, let hp = hintPtr {
-            // Fast sequential hit for unique large objects (e.g. Dictionary decoding in tape order).
-            let saved = hp.pointee
+        guard slot.pointee.objectIndex == objectIndex else {
+            var cur = firstKeyIdx
+            while cur < endIndex {
+                let valIdx = cur &+ 1
+                if tape.pointee.keyEquals(at: cur, utf8Base: utf8Base, length: len, length32: len32, aux: aux) {
+                    return valIdx
+                }
+                cur = tape.pointee.nextIndex(after: valIdx)
+            }
+            return nil
+        }
+
+        if !slot.pointee.tableBuilt {
+            var steps = slot.pointee.linearSteps
+            var cur = firstKeyIdx
+            while cur < endIndex && steps < JSONTape.lazyHashStepBudget {
+                let valIdx = cur &+ 1
+                steps &+= 1
+                if tape.pointee.keyEquals(at: cur, utf8Base: utf8Base, length: len, length32: len32, aux: aux) {
+                    slot.pointee.linearSteps = steps
+                    return valIdx
+                }
+                cur = tape.pointee.nextIndex(after: valIdx)
+            }
+            if cur >= endIndex {
+                slot.pointee.linearSteps = steps
+                return nil
+            }
+            tape.pointee.buildKeyTable(
+                into: slot,
+                objectIndex: objectIndex,
+                endIndex: endIndex,
+                memberCount: memberCount
+            )
+        }
+
+        if !slot.pointee.hasDuplicates {
+            let saved = slot.pointee.hint
             if saved >= firstKeyIdx && saved < endIndex
                 && tape.pointee.keyEquals(at: saved, utf8Base: utf8Base, length: len, length32: len32, aux: aux) {
                 let valIdx = saved &+ 1
                 let next = tape.pointee.nextIndex(after: valIdx)
-                hp.pointee = next < endIndex ? next : firstKeyIdx
+                slot.pointee.hint = next < endIndex ? next : firstKeyIdx
                 return valIdx
             }
         }
-        var slot = Int(truncatingIfNeeded: hashUTF8Bytes(utf8Base, count: len)) & keyTableMask
+
+        let table = slot.pointee.keyTable!
+        let mask = slot.pointee.keyTableMask
+        var bucket = Int(truncatingIfNeeded: hashUTF8Bytes(utf8Base, count: len)) & mask
         while true {
-            let keyIdx = Int(table[slot])
+            let keyIdx = Int(table[bucket])
             if keyIdx < 0 {
                 return nil
             }
             if tape.pointee.keyEquals(at: keyIdx, utf8Base: utf8Base, length: len, length32: len32, aux: aux) {
-                return keyIdx &+ 1
+                let valIdx = keyIdx &+ 1
+                if !slot.pointee.hasDuplicates {
+                    let next = tape.pointee.nextIndex(after: valIdx)
+                    slot.pointee.hint = next < endIndex ? next : firstKeyIdx
+                }
+                return valIdx
             }
-            slot = (slot &+ 1) & keyTableMask
+            bucket = (bucket &+ 1) & mask
         }
     }
 
@@ -1506,12 +1574,12 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
             let aux = len > 0 ? (UInt16(first) | (UInt16(last) &<< 8)) : 0
             let utf8Base = utf8.baseAddress
 
-            if let table = keyTable {
-                return findValueIndexHashed(table: table, utf8Base: utf8Base, length: len, length32: len32, aux: aux)
+            if let slot = lookupSlot {
+                return findValueIndexWide(slot: slot, utf8Base: utf8Base, length: len, length32: len32, aux: aux)
             }
 
-            // Small objects (<= 64 keys): tight linear scan from firstKeyIdx guarantees
-            // deterministic first-occurrence matching with zero hint/wrap overhead.
+            // Small objects (<= 16 keys): tight linear scan from firstKeyIdx guarantees
+            // deterministic first-occurrence matching with zero hint/hash overhead.
             var cur = firstKeyIdx
             while cur < endIndex {
                 let valIdx = cur &+ 1
@@ -1668,7 +1736,9 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
     }
 
     func superDecoder() throws -> any Decoder {
-        let idx = findValueIndex(forKey: "super") ?? objectIndex
+        guard let idx = findValueIndex(forKey: "super") else {
+            return PopNullDecoder()
+        }
         return PopTapeDecoder(
             tape: tape,
             index: idx,
@@ -1679,7 +1749,9 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
     }
 
     func superDecoder(forKey key: Key) throws -> any Decoder {
-        let idx = try requireValueIndex(forKey: key)
+        guard let idx = findValueIndex(forKey: key.stringValue) else {
+            return PopNullDecoder()
+        }
         return PopTapeDecoder(
             tape: tape,
             index: idx,
@@ -1687,6 +1759,66 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
             dateStrategy: dateStrategy,
             dataStrategy: dataStrategy
         )
+    }
+}
+
+/// Decoder representing a missing `super` / `superDecoder(forKey:)` key as JSON `null`
+/// (matching `Foundation.JSONDecoder` and `JSONValueDecoder`), never falling back to the
+/// enclosing subclass object.
+private struct PopNullDecoder: Decoder {
+    var codingPath: [any CodingKey] { [] }
+    var userInfo: [CodingUserInfoKey: Any] { [:] }
+
+    func container<Key: CodingKey>(keyedBy type: Key.Type) throws -> KeyedDecodingContainer<Key> {
+        throw DecodingError.valueNotFound(
+            [String: Any].self,
+            .init(codingPath: codingPath, debugDescription: "Cannot get keyed container -- found null value instead")
+        )
+    }
+
+    func unkeyedContainer() throws -> any UnkeyedDecodingContainer {
+        throw DecodingError.valueNotFound(
+            [Any].self,
+            .init(codingPath: codingPath, debugDescription: "Cannot get unkeyed container -- found null value instead")
+        )
+    }
+
+    func singleValueContainer() throws -> any SingleValueDecodingContainer {
+        PopNullSingleValueDecodingContainer()
+    }
+}
+
+private struct PopNullSingleValueDecodingContainer: SingleValueDecodingContainer {
+    var codingPath: [any CodingKey] { [] }
+
+    func decodeNil() -> Bool { true }
+
+    private func valueNotFound<T>(_ type: T.Type) -> DecodingError {
+        DecodingError.valueNotFound(
+            type,
+            .init(codingPath: codingPath, debugDescription: "Expected \(type) value but found null instead")
+        )
+    }
+
+    func decode(_ type: Bool.Type) throws -> Bool { throw valueNotFound(type) }
+    func decode(_ type: String.Type) throws -> String { throw valueNotFound(type) }
+    func decode(_ type: Double.Type) throws -> Double { throw valueNotFound(type) }
+    func decode(_ type: Float.Type) throws -> Float { throw valueNotFound(type) }
+    func decode(_ type: Int.Type) throws -> Int { throw valueNotFound(type) }
+    func decode(_ type: Int8.Type) throws -> Int8 { throw valueNotFound(type) }
+    func decode(_ type: Int16.Type) throws -> Int16 { throw valueNotFound(type) }
+    func decode(_ type: Int32.Type) throws -> Int32 { throw valueNotFound(type) }
+    func decode(_ type: Int64.Type) throws -> Int64 { throw valueNotFound(type) }
+    func decode(_ type: UInt.Type) throws -> UInt { throw valueNotFound(type) }
+    func decode(_ type: UInt8.Type) throws -> UInt8 { throw valueNotFound(type) }
+    func decode(_ type: UInt16.Type) throws -> UInt16 { throw valueNotFound(type) }
+    func decode(_ type: UInt32.Type) throws -> UInt32 { throw valueNotFound(type) }
+    func decode(_ type: UInt64.Type) throws -> UInt64 { throw valueNotFound(type) }
+    func decode<T: Decodable>(_ type: T.Type) throws -> T {
+        if type == JSONValue.self {
+            return JSONValue.null as! T
+        }
+        return try T(from: PopNullDecoder())
     }
 }
 
