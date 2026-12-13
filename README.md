@@ -209,8 +209,21 @@ PopJSON's performance comes from combining modern byte-level and numerical algor
   - Value unboxing branches on `TapeTag` first and uses exact metatype equality (`T.self == ...`) rather than `as` dynamic casts (`swift_dynamicCast`).
 
 ### 4. Modern IEEE-754 Number Algorithms (Pure Swift)
-- **Parsing — Eisel-Lemire (`EiselLemire.swift`)**: Uses native 64×64→128-bit widening multiplication (`UInt64.multipliedFullWidth(by:)`) with a split 128-bit power-of-5 table covering exponents `-342...308`. The 99.6% fast path touches only the 5.2 KiB `pow5Hi` table (L1-cache resident) and produces bit-exact IEEE-754 round-to-nearest-even `Double`s with zero heap allocations, delegating only rare subnormal/overflow/midpoint boundaries to an exact fallback.
+- **Parsing — Single-Rounding Eisel-Lemire (`EiselLemire.swift`)**: Uses native 64×64→128-bit widening multiplication (`UInt64.multipliedFullWidth(by:)`) with a split 128-bit power-of-5 table covering exponents `-342...308`. The 99.6% fast path touches only the 5.2 KiB `pow5Hi` table (L1-cache resident) and produces bit-exact, single-rounding IEEE-754 `Double` and `Float` values with zero heap allocations, delegating only rare subnormal/overflow/midpoint boundaries to an exact fallback. Fractional and scientific-notation `Int64`/`UInt64` literals (e.g. `9007199254740993.0`, `90071992547409930e-1`) are parsed directly from exact decimal bytes without routing through `Double`.
 - **Formatting — Ryu `d2s` (`RyuDouble.swift`) + Two-Digit Integer Table**: Integers format directly into a stack buffer via a 200-byte `"00"..."99"` table. Finite `Double`s format directly into the writer's raw byte buffer using a pure-Swift implementation of Ulf Adams's Ryu algorithm, producing shortest exact round-trip ASCII representations with zero `String` heap allocations.
+
+---
+
+## Compliance & Numerical Accuracy Verification
+
+In addition to its built-in Swift Testing suite, PopJSON is verified against independent RFC 8259 and IEEE-754 test suites in Release builds:
+
+| Verification Suite | Scope | Result |
+|---|---|---|
+| **[JSONTestSuite](https://github.com/nst/JSONTestSuite)** *(Nicolas Seriot)* | All mandatory `y_*` (95) and `n_*` (188) tests across `JSONValue`, `PopJSONDecoder`, and `DirectJSONParser.skipValue` (954 isolated process runs) | **95/95 accepted**, **188/188 rejected**, **0 crashes**, **0 timeouts** |
+| **[`parse-number-fxx-test-data`](https://github.com/nigeltao/parse-number-fxx-test-data)** *(Nigel Tao — Google double-conversion, Wuffs, IBM fpgen, Lemire fast-double-parser/fast-float, FreeType, float16)* | **811,141** RFC 8259–valid numbers — `Double` (`PopJSONDecoder` & `JSONValue`) | **780,697 / 780,697 finite bit-exact (0 wrong bits, 0 false rejections)**; **30,444 / 30,444 overflows rejected** |
+| **[`parse-number-fxx-test-data`](https://github.com/nigeltao/parse-number-fxx-test-data)** | **811,141** RFC 8259–valid numbers — `Float` (`PopJSONDecoder`, single-rounding) | **684,825 / 684,825 finite bit-exact (0 wrong bits, 0 false rejections)**; **126,316 / 126,316 overflows rejected** |
+| **Exact 64-bit Integers & Boundary Stress** | Large `Int64`/`UInt64` in decimal/exponent forms (`> 2⁵³`, `Int64.min` / `UInt64.max` boundaries), `-0.0` sign round-trip, 512/513 nesting depth enforcement, 1M-int arrays, 100k-key objects, 8 MiB strings, 100k-line corrupted JSONL, ~200k random float round-trips | **0 mismatches**, **0 crashes** |
 
 ---
 
@@ -232,7 +245,7 @@ Add `PopJSON` to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/tutu-studio/PopJSON.git", from: "1.1.0"),
+    .package(url: "https://github.com/tutu-studio/PopJSON.git", from: "1.1.1"),
 ]
 ```
 
@@ -317,6 +330,8 @@ PopJSON currently focuses on strict RFC 8259 JSON and high-throughput default `C
 - Full nested `codingPath` reconstruction on thrown errors and JSON5 extensions
 - Non-LIFO interleaved multi-container writes in custom `Encodable.encode(to:)` implementations
 - `JSONSerialization`-style Objective-C `Any`/`NSNumber` bridging
+- **Duplicate object keys**: Per RFC 8259 §4, object member names should be unique; on duplicate keys (`{"a":1,"a":2}`), keyed `Codable` structs match the first occurrence (`1`, like `Foundation.JSONDecoder`), while `Dictionary` and `JSONValue` retain the last occurrence (`2`, like `JSONSerialization`).
+- **Object key matching**: Keys are matched by exact UTF-8 bytes (matching RFC 8259 §8.3, `swift-yyjson`, and `serde_json`), rather than Swift `String` Unicode canonical equivalence (NFC vs NFD).
 
 ---
 
