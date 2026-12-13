@@ -1603,7 +1603,7 @@ import Testing
         }
     }
 
-    @Test("v1.1.7 review regressions: O(1) trailing reopen cache, nested watermark compaction, embedded JSONValue non-finite path, typed end-of-array valueNotFound, fast numeric array tree boxing")
+    @Test("v1.1.7 review regressions: repeated trailing reopen, nested watermark compaction, embedded JSONValue non-finite path, typed end-of-array valueNotFound, fast numeric array tree boxing")
     func review117Regressions() throws {
         struct DynKey: CodingKey {
             let stringValue: String
@@ -1716,6 +1716,312 @@ import Testing
         #expect(throws: EncodingError.self) { _ = try JSONValueEncoder().encode([1.0, Double.nan]) }
         #expect(throws: EncodingError.self) { _ = try JSONValueEncoder().encode([Float(1), Float.infinity]) }
         #expect(throws: EncodingError.self) { _ = try JSONValueEncoder().encode([Decimal(1), Decimal.nan]) }
+    }
+
+    @Test("v1.1.9 review regressions: escaped key isolation, overwrite-then-reopen consistency, repeated wide-child reopen, DirectJSONParser cursor rewind, JSONValue Decimal 1e128..1e165, empty top-level Encodable rejection")
+    func review119Regressions() throws {
+        struct DynKey: CodingKey {
+            let stringValue: String
+            var intValue: Int? { nil }
+            init(_ s: String) { self.stringValue = s }
+            init(stringValue: String) { self.stringValue = stringValue }
+            init?(intValue: Int) { nil }
+        }
+
+        // 1. Escaped key vs literal backslash key must never collide in trailing reopen cache (all 34 escapable ASCII chars).
+        struct EscapedPairProbe: Encodable {
+            let first: String
+            let second: String
+            let isObject: Bool
+            let pad: Int
+            func encode(to encoder: Encoder) throws {
+                var root = encoder.container(keyedBy: DynKey.self)
+                for i in 0..<pad {
+                    try root.encode(i, forKey: DynKey("p\(i)"))
+                }
+                if isObject {
+                    var a = root.nestedContainer(keyedBy: DynKey.self, forKey: DynKey(first))
+                    try a.encode(1, forKey: DynKey("x"))
+                    var b = root.nestedContainer(keyedBy: DynKey.self, forKey: DynKey(second))
+                    try b.encode(2, forKey: DynKey("y"))
+                } else {
+                    var a = root.nestedUnkeyedContainer(forKey: DynKey(first))
+                    try a.encode(1)
+                    var b = root.nestedUnkeyedContainer(forKey: DynKey(second))
+                    try b.encode(2)
+                }
+            }
+        }
+        var escapablePairs: [(String, String)] = []
+        for code: UInt8 in 0..<32 {
+            let escapedChar = String(UnicodeScalar(code))
+            let literal: String
+            switch code {
+            case 0x08: literal = "\\b"
+            case 0x09: literal = "\\t"
+            case 0x0A: literal = "\\n"
+            case 0x0C: literal = "\\f"
+            case 0x0D: literal = "\\r"
+            default: literal = String(format: "\\u%04x", code)
+            }
+            escapablePairs.append((escapedChar, literal))
+        }
+        escapablePairs.append(("\"", "\\\""))
+        escapablePairs.append(("\\", "\\\\"))
+
+        let fEnc = JSONEncoder()
+        let pEnc = PopJSONEncoder()
+        for (a, b) in escapablePairs {
+            for (first, second) in [(a, b), (b, a)] {
+                for isObject in [false, true] {
+                    for pad in [0, 20] {
+                        let probe = EscapedPairProbe(first: first, second: second, isObject: isObject, pad: pad)
+                        let fVal = try JSONValue.decode(from: fEnc.encode(probe))
+                        let pVal = try JSONValue.decode(from: pEnc.encode(probe))
+                        #expect(pVal == fVal)
+                    }
+                }
+            }
+        }
+
+        // 2. Overwriting trailing container with same-length or different-length value must invalidate lastClosed* cache completely.
+        enum RowKey: String, CodingKey { case row }
+        struct ReplaceArrayThenReopen: Encodable {
+            let pad: Int
+            let useJSONValue: Bool
+            let replacement: [Int]
+            var observedCountBox: CountBox
+            func encode(to encoder: Encoder) throws {
+                var root = encoder.container(keyedBy: DynKey.self)
+                for i in 0..<pad { try root.encode(i, forKey: DynKey("p\(i)")) }
+                var a = root.nestedUnkeyedContainer(forKey: DynKey("row"))
+                try a.encode(1)
+                try a.encode(2)
+                if useJSONValue {
+                    try root.encode(JSONValue.array(replacement.map { .number(Double($0)) }), forKey: DynKey("row"))
+                } else {
+                    try root.encode(replacement, forKey: DynKey("row"))
+                }
+                var b = root.nestedUnkeyedContainer(forKey: DynKey("row"))
+                observedCountBox.value = b.count
+                try b.encode(9)
+            }
+        }
+        final class CountBox: @unchecked Sendable { var value: Int = -1 }
+
+        for pad in [0, 20] {
+            for useJSONValue in [false, true] {
+                for replacement in [[123], [1234], [1, 2, 3]] {
+                    let pBox = CountBox()
+                    let pData = try pEnc.encode(ReplaceArrayThenReopen(pad: pad, useJSONValue: useJSONValue, replacement: replacement, observedCountBox: pBox))
+                    #expect(pBox.value == replacement.count)
+                    let pDecoded = try PopJSONDecoder().decode([String: JSONValue].self, from: pData)
+                    let expectedArr = JSONValue.array((replacement + [9]).map { .number(Double($0)) })
+                    #expect(pDecoded["row"] == expectedArr)
+                    if useJSONValue {
+                        let fBox = CountBox()
+                        let fData = try fEnc.encode(ReplaceArrayThenReopen(pad: pad, useJSONValue: true, replacement: replacement, observedCountBox: fBox))
+                        #expect(pBox.value == fBox.value)
+                        #expect(try JSONValue.decode(from: pData) == JSONValue.decode(from: fData))
+                    }
+                }
+            }
+        }
+
+        struct ReplaceObjectThenReopen: Encodable {
+            let pad: Int
+            let useJSONValue: Bool
+            let replacementKey: String
+            func encode(to encoder: Encoder) throws {
+                var root = encoder.container(keyedBy: DynKey.self)
+                for i in 0..<pad { try root.encode(i, forKey: DynKey("p\(i)")) }
+                var a = root.nestedContainer(keyedBy: DynKey.self, forKey: DynKey("row"))
+                try a.encode(1, forKey: DynKey("a"))
+                if useJSONValue {
+                    try root.encode(JSONValue.object([replacementKey: .number(2)]), forKey: DynKey("row"))
+                } else {
+                    try root.encode([replacementKey: 2], forKey: DynKey("row"))
+                }
+                var b = root.nestedContainer(keyedBy: DynKey.self, forKey: DynKey("row"))
+                try b.encode(3, forKey: DynKey(replacementKey))
+            }
+        }
+        for pad in [0, 20] {
+            for useJSONValue in [false, true] {
+                for replacementKey in ["b", "bb", "a"] {
+                    let probe = ReplaceObjectThenReopen(pad: pad, useJSONValue: useJSONValue, replacementKey: replacementKey)
+                    let pData = try pEnc.encode(probe)
+                    if useJSONValue {
+                        let fData = try fEnc.encode(probe)
+                        #expect(try JSONValue.decode(from: pData) == JSONValue.decode(from: fData))
+                    }
+                    // Also ensure no duplicate keys inside raw JSON bytes (colon count proves uniqueness).
+                    let decoded = try PopJSONDecoder().decode([String: JSONValue].self, from: pData)
+                    if case .object(let inner) = decoded["row"] {
+                        #expect(inner[replacementKey] == .number(3))
+                        #expect(inner.count == 1)
+                    } else {
+                        Issue.record("Expected row object")
+                    }
+                    #expect(pData.filter { $0 == 0x3A }.count == pad + 2)
+                }
+            }
+        }
+
+        // 3. Repeated trailing wide-child reopen for plain key, escaped key, overwrite-then-reopen, and parent crossing 16 keys.
+        struct WideChildReopen: Encodable {
+            let keyName: String
+            let count: Int
+            let overwriteMidway: Bool
+            func encode(to encoder: Encoder) throws {
+                var root = encoder.container(keyedBy: DynKey.self)
+                for i in 0..<count {
+                    var child = root.nestedContainer(keyedBy: DynKey.self, forKey: DynKey(keyName))
+                    try child.encode(i, forKey: DynKey("k\(i)"))
+                    if overwriteMidway && i == 32 {
+                        try child.encode(9999, forKey: DynKey("k0"))
+                    }
+                }
+            }
+        }
+        for (keyName, overwrite) in [("child", false), ("child\nkey", false), ("child", true)] {
+            let data = try pEnc.encode(WideChildReopen(keyName: keyName, count: 64, overwriteMidway: overwrite))
+            #expect(data.filter { $0 == 0x3A }.count == 65) // 1 outer + 64 inner
+            let decoded = try PopJSONDecoder().decode([String: [String: Int]].self, from: data)
+            let inner = try #require(decoded[keyName])
+            #expect(inner.count == 64)
+            #expect(inner["k0"] == (overwrite ? 9999 : 0))
+            #expect(inner["k63"] == 63)
+        }
+
+        // Parent crosses wideKeyTableThreshold (16) while a wide child's key table is parked.
+        struct ParentCrossesThresholdWithParkedChild: Encodable {
+            func encode(to encoder: Encoder) throws {
+                var root = encoder.container(keyedBy: DynKey.self)
+                for i in 0..<15 {
+                    try root.encode(i, forKey: DynKey("p\(i)"))
+                }
+                for j in 0..<32 {
+                    var child = root.nestedContainer(keyedBy: DynKey.self, forKey: DynKey("tail\nchild"))
+                    try child.encode(j, forKey: DynKey("c\(j)"))
+                }
+                // Reopening escaped 16th key forces parent to build its key table while child's slot is parked.
+                var childAgain = root.nestedContainer(keyedBy: DynKey.self, forKey: DynKey("tail\nchild"))
+                try childAgain.encode(32, forKey: DynKey("c32"))
+                try childAgain.encode(777, forKey: DynKey("c0"))
+                try root.encode("done", forKey: DynKey("p16"))
+            }
+        }
+        let crossData = try pEnc.encode(ParentCrossesThresholdWithParkedChild())
+        let crossRef = try fEnc.encode(ParentCrossesThresholdWithParkedChild())
+        #expect(try JSONValue.decode(from: crossData) == JSONValue.decode(from: crossRef))
+        #expect(crossData.filter { $0 == 0x3A }.count == 15 + 1 + 33 + 1)
+
+        // 4. DirectJSONParser rewinds cursor on failed readInt64 / readInt / readDouble / readString.
+        let cursorCases: [(String, Double)] = [
+            ("3.5", 3.5),
+            ("-3.5", -3.5),
+            ("12345678901234567890", 1.2345678901234567e+19),
+            ("18446744073709551615", 1.8446744073709552e+19),
+            ("-12345678901234567890", -1.2345678901234567e+19),
+            ("9223372036854775808", 9.223372036854776e+18),
+            ("12345678901234567890123", 1.2345678901234568e+22),
+            ("0.0", 0.0),
+            ("1e5", 100_000.0),
+        ]
+        for (rawToken, expected) in cursorCases {
+            let bytes = Data(rawToken.utf8)
+            let parsedDouble: Double = try bytes.withUnsafeBytes { raw in
+                try DirectJSONParser.withRootParser(from: raw, maxDepth: DirectJSONParser.defaultMaxDepth) { parser in
+                    let failedInt = try? parser.readInt64()
+                    #expect(failedInt == nil)
+                    #expect(parser.currentOffset == 0)
+                    return try parser.readDouble()
+                }
+            }
+            #expect(parsedDouble == expected)
+        }
+        // Array mixed Int64/UInt64 fallback without manual seek().
+        let mixedArray = Data("[1, 18446744073709551615, 42]".utf8)
+        let mixedOut: [Double] = try mixedArray.withUnsafeBytes { raw in
+            try DirectJSONParser.withRootParser(from: raw, maxDepth: DirectJSONParser.defaultMaxDepth) { parser in
+                var out: [Double] = []
+                try parser.forEachArrayElement(depth: 0) { p in
+                    if let i = try? p.readInt64() {
+                        out.append(Double(i))
+                    } else {
+                        out.append(try p.readDouble())
+                    }
+                }
+                return out
+            }
+        }
+        #expect(mixedOut == [1.0, 1.8446744073709552e+19, 42.0])
+
+        // readDouble overflow and readString failure also leave cursor at token start.
+        let overflowToken = Data("1e400".utf8)
+        _ = try? overflowToken.withUnsafeBytes { raw in
+            try DirectJSONParser.withRootParser(from: raw, maxDepth: DirectJSONParser.defaultMaxDepth) { parser in
+                #expect((try? parser.readDouble()) == nil)
+                #expect(parser.currentOffset == 0)
+            }
+        }
+        let badStringToken = Data("\"unterminated".utf8)
+        _ = try? badStringToken.withUnsafeBytes { raw in
+            try DirectJSONParser.withRootParser(from: raw, maxDepth: DirectJSONParser.defaultMaxDepth) { parser in
+                #expect((try? parser.readString()) == nil)
+                #expect(parser.currentOffset == 0)
+            }
+        }
+
+        // 5. JSONValueDecoder Decimal 1e120...1e165 (and negative) round-trip, and overflow/underflow rejection.
+        let treeEnc = JSONValueEncoder()
+        let treeDec = JSONValueDecoder()
+        for exp in 120...165 {
+            for sign in [1.0, -1.0] {
+                let d = sign * pow(10.0, Double(exp))
+                let decoded = try treeDec.decode(Decimal.self, from: .number(d))
+                #expect(!decoded.isNaN)
+                let back = try treeEnc.encode(decoded)
+                #expect(back == .number(d))
+            }
+        }
+        let d10e127 = try #require(Decimal(string: "10e127", locale: Locale(identifier: "en_US_POSIX")))
+        let tree10e127 = try treeEnc.encode(d10e127)
+        #expect(try treeDec.decode(Decimal.self, from: tree10e127) == d10e127)
+        let nearMax = try treeDec.decode(Decimal.self, from: .number(3.4e165))
+        #expect(!nearMax.isNaN)
+        for outOfRange in [3.5e165, 1e166, 1e200, -1e200, 1e-129, 1e-200] {
+            #expect(throws: DecodingError.self) {
+                _ = try treeDec.decode(Decimal.self, from: .number(outOfRange))
+            }
+        }
+
+        // 6. Empty top-level Encodable throws EncodingError.invalidValue, while nested and synthesized empty structs emit {}.
+        struct EmptyEnc: Encodable { func encode(to encoder: Encoder) throws {} }
+        struct UnusedSVC: Encodable { func encode(to encoder: Encoder) throws { _ = encoder.singleValueContainer() } }
+        struct SingleWrapper: Encodable {
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.singleValueContainer()
+                try c.encode(EmptyEnc())
+            }
+        }
+        struct SynthesizedEmpty: Encodable {}
+        struct NestedBox: Encodable { let item = EmptyEnc() }
+
+        #expect(throws: EncodingError.self) { _ = try pEnc.encode(EmptyEnc()) }
+        #expect(throws: EncodingError.self) { _ = try treeEnc.encode(EmptyEnc()) }
+        #expect(throws: EncodingError.self) { _ = try pEnc.encode(UnusedSVC()) }
+        #expect(throws: EncodingError.self) { _ = try treeEnc.encode(UnusedSVC()) }
+
+        #expect(try String(decoding: pEnc.encode(SingleWrapper()), as: UTF8.self) == "{}")
+        #expect(try treeEnc.encode(SingleWrapper()) == .object([:]))
+        #expect(try String(decoding: pEnc.encode(SynthesizedEmpty()), as: UTF8.self) == "{}")
+        #expect(try treeEnc.encode(SynthesizedEmpty()) == .object([:]))
+        #expect(try String(decoding: pEnc.encode(NestedBox()), as: UTF8.self) == #"{"item":{}}"#)
+        #expect(try treeEnc.encode(NestedBox()) == .object(["item": .object([:])]))
+        #expect(try String(decoding: pEnc.encode([EmptyEnc()]), as: UTF8.self) == "[{}]")
+        #expect(try treeEnc.encode([EmptyEnc()]) == .array([.object([:])]))
     }
 
     private static func captureEncodeInvalidPath(_ operation: () throws -> Data) -> String {

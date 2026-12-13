@@ -9,7 +9,7 @@ public struct JSONValueEncoder: Sendable {
     public init() {}
 
     public func encode<T: Encodable>(_ value: T) throws -> JSONValue {
-        try JSONValueEncoding.box(value, codingPath: [])
+        try JSONValueEncoding.box(value, codingPath: [], isRoot: true)
     }
 }
 
@@ -55,7 +55,7 @@ private final class JSONValueEncoding: Encoder {
         }
     }
 
-    static func box<T: Encodable>(_ value: T, codingPath: [any CodingKey]) throws -> JSONValue {
+    static func box<T: Encodable>(_ value: T, codingPath: [any CodingKey], isRoot: Bool = false) throws -> JSONValue {
         if T.self == String.self {
             return .string(value as! String)
         }
@@ -174,6 +174,12 @@ private final class JSONValueEncoding: Encoder {
         }
         let encoder = JSONValueEncoding(codingPath: codingPath)
         try value.encode(to: encoder)
+        if isRoot, case .none = encoder.storage {
+            throw EncodingError.invalidValue(value, EncodingError.Context(
+                codingPath: codingPath,
+                debugDescription: "Top-level \(T.self) did not encode any values."
+            ))
+        }
         return encoder.value
     }
 
@@ -386,7 +392,9 @@ private func parseShortDecimalASCII(bytes: UnsafePointer<UInt8>, count: Int) -> 
         while i < count {
             let d = bytes[i] &- 0x30
             guard d <= 9 else { break }
-            exp = exp &* 10 &+ Int(d)
+            if exp < 10_000 {
+                exp = exp &* 10 &+ Int(d)
+            }
             i &+= 1
         }
         if expNeg { exp = -exp }
@@ -423,28 +431,6 @@ private func decimalToFiniteDouble(_ decimal: Decimal) -> Double? {
     if decimal.isZero {
         return decimal.sign == .minus ? -0.0 : 0.0
     }
-    #if canImport(Darwin)
-    let len = decimal._length
-    if len <= 4 {
-        let mTuple = decimal._mantissa
-        var m: UInt64 = 0
-        if len >= 1 { m = UInt64(mTuple.0) }
-        if len >= 2 { m |= UInt64(mTuple.1) &<< 16 }
-        if len >= 3 { m |= UInt64(mTuple.2) &<< 32 }
-        if len >= 4 { m |= UInt64(mTuple.3) &<< 48 }
-        let exp10 = Int(decimal._exponent)
-        let isNeg = decimal.sign == .minus
-        if m <= 9_007_199_254_740_991 && exp10 >= -22 && exp10 <= 22 {
-            let val = exp10 >= 0
-                ? Double(m) * DirectJSONParser.powerOf10(exp10)
-                : Double(m) / DirectJSONParser.powerOf10(-exp10)
-            return isNeg ? -val : val
-        }
-        if let fast = EiselLemire.parse(mantissa: m, exp10: exp10, isNegative: isNeg) {
-            return fast
-        }
-    }
-    #endif
     var desc = decimal.description
     if let fast = desc.withUTF8({ utf8 -> Double? in
         guard let base = utf8.baseAddress, utf8.count > 0 else { return nil }
@@ -681,9 +667,7 @@ private struct JSONValueDecoding: Decoder {
         }
         if type == Decimal.self {
             guard case .number(let number) = value else { throw mismatch(type, value, codingPath) }
-            guard number.isFinite,
-                  let dec = Decimal(string: String(number), locale: Locale(identifier: "en_US_POSIX")),
-                  !dec.isNaN else {
+            guard let dec = decimalFromFiniteDouble(number) else {
                 throw DecodingError.dataCorrupted(DecodingError.Context(
                     codingPath: codingPath,
                     debugDescription: "Parsed JSON number <\(number)> does not fit in Decimal."
@@ -695,6 +679,46 @@ private struct JSONValueDecoding: Decoder {
             return value as! T
         }
         return try T(from: JSONValueDecoding(value: value, codingPath: codingPath))
+    }
+
+    private static func decimalFromFiniteDouble(_ number: Double) -> Decimal? {
+        guard number.isFinite else { return nil }
+        let posix = Locale(identifier: "en_US_POSIX")
+        let text = String(number)
+        if let dec = Decimal(string: text, locale: posix), !dec.isNaN {
+            return dec
+        }
+        // Decimal's Int8 exponent caps at 127 while its 128-bit significand holds
+        // values up to ~3.4028e+165. Re-express scientific strings with exponent
+        // 128...165 as ...e+127 so valid Decimal values round-trip through JSONValue.
+        guard let eIdx = text.firstIndex(where: { $0 == "e" || $0 == "E" }),
+              let exp = Int(text[text.index(after: eIdx)...]),
+              exp > 127 && exp <= 165 else {
+            return nil
+        }
+        let isNegative = text.hasPrefix("-")
+        let mantissa = isNegative ? text[text.index(after: text.startIndex)..<eIdx] : text[..<eIdx]
+        let digits: String
+        let fracCount: Int
+        if let dot = mantissa.firstIndex(of: ".") {
+            digits = String(mantissa[..<dot]) + String(mantissa[mantissa.index(after: dot)...])
+            fracCount = mantissa.distance(from: mantissa.index(after: dot), to: mantissa.endIndex)
+        } else {
+            digits = String(mantissa)
+            fracCount = 0
+        }
+        let shift = exp - 127
+        let normalized: String
+        if shift >= fracCount {
+            normalized = (isNegative ? "-" : "") + digits + String(repeating: "0", count: shift - fracCount) + "e+127"
+        } else {
+            let split = digits.index(digits.endIndex, offsetBy: -(fracCount - shift))
+            normalized = (isNegative ? "-" : "") + digits[..<split] + "." + digits[split...] + "e+127"
+        }
+        guard let dec = Decimal(string: normalized, locale: posix), !dec.isNaN else {
+            return nil
+        }
+        return dec
     }
 
     static func mismatch(_ type: Any.Type, _ value: JSONValue, _ codingPath: [any CodingKey]) -> DecodingError {

@@ -451,7 +451,13 @@ public struct DirectJSONParser {
         guard cursor < count, bytes[cursor] == 0x22 else {
             throw DirectJSONError.typeMismatch(expected: "string")
         }
-        return try parseString()
+        let saved = cursor
+        do {
+            return try parseString()
+        } catch {
+            cursor = saved
+            throw error
+        }
     }
 
     @inlinable @inline(__always)
@@ -482,60 +488,72 @@ public struct DirectJSONParser {
     }
 
     /// Reads an exact `Int64` integer token (rejecting floats/overflows).
+    /// On error, `cursor` is left unchanged at the start of the token.
     public mutating func readInt64() throws -> Int64 {
         guard cursor < count else { throw DirectJSONError.unexpectedEndOfInput }
         let start = cursor
+        var pos = start
         let isNegative: Bool
-        if bytes[cursor] == 0x2D {
+        if bytes[pos] == 0x2D {
             isNegative = true
-            cursor &+= 1
-            guard cursor < count else { throw DirectJSONError.invalidNumber(offset: start) }
+            pos &+= 1
+            guard pos < count else { throw DirectJSONError.invalidNumber(offset: start) }
         } else {
             isNegative = false
         }
 
         var magnitude: UInt64 = 0
         var digits = 0
-        let firstDigit = bytes[cursor]
+        let firstDigit = bytes[pos]
         if firstDigit == 0x30 {
-            cursor &+= 1
-            if cursor < count, bytes[cursor] >= 0x30, bytes[cursor] <= 0x39 {
+            pos &+= 1
+            if pos < count, bytes[pos] >= 0x30, bytes[pos] <= 0x39 {
                 throw DirectJSONError.invalidNumber(offset: start)
             }
         } else if firstDigit >= 0x31 && firstDigit <= 0x39 {
             magnitude = UInt64(firstDigit &- 0x30)
             digits = 1
-            cursor &+= 1
-            while cursor < count {
-                let d = bytes[cursor] &- 0x30
+            pos &+= 1
+            while pos < count {
+                let d = bytes[pos] &- 0x30
                 if d > 9 { break }
                 guard digits < 19 else {
                     throw DirectJSONError.typeMismatch(expected: "Int64")
                 }
                 magnitude = magnitude &* 10 &+ UInt64(d)
                 digits &+= 1
-                cursor &+= 1
+                pos &+= 1
             }
         } else {
             throw DirectJSONError.typeMismatch(expected: "Int64")
         }
 
-        if cursor < count {
-            let next = bytes[cursor]
+        if pos < count {
+            let next = bytes[pos]
             if next == 0x2E || next == 0x65 || next == 0x45 {
                 throw DirectJSONError.typeMismatch(expected: "Int64")
             }
         }
 
         if isNegative {
-            if magnitude == 0 { return 0 }
-            if magnitude <= UInt64(Int64.max) { return -Int64(magnitude) }
-            if magnitude == UInt64(Int64.max) &+ 1 { return Int64.min }
+            if magnitude == 0 {
+                cursor = pos
+                return 0
+            }
+            if magnitude <= UInt64(Int64.max) {
+                cursor = pos
+                return -Int64(magnitude)
+            }
+            if magnitude == UInt64(Int64.max) &+ 1 {
+                cursor = pos
+                return Int64.min
+            }
             throw DirectJSONError.typeMismatch(expected: "Int64")
         }
         guard magnitude <= UInt64(Int64.max) else {
             throw DirectJSONError.typeMismatch(expected: "Int64")
         }
+        cursor = pos
         return Int64(magnitude)
     }
 
@@ -547,8 +565,10 @@ public struct DirectJSONParser {
 
     @inlinable @inline(__always)
     public mutating func readInt() throws -> Int {
+        let saved = cursor
         let value = try readInt64()
         guard let converted = Int(exactly: value) else {
+            cursor = saved
             throw DirectJSONError.typeMismatch(expected: "Int")
         }
         return converted
@@ -567,7 +587,13 @@ public struct DirectJSONParser {
         guard b == 0x2D || (b >= 0x30 && b <= 0x39) else {
             throw DirectJSONError.typeMismatch(expected: "Double")
         }
-        return try parseDoubleDirect()
+        let saved = cursor
+        do {
+            return try parseDoubleDirect()
+        } catch {
+            cursor = saved
+            throw error
+        }
     }
 
     @inlinable @inline(__always)
