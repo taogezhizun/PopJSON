@@ -481,8 +481,9 @@ import Testing
         let dupStructPop = try popDec.decode(Dup.self, from: dupData)
         let dupStructFound = try JSONDecoder().decode(Dup.self, from: dupData)
         #expect(dupStructPop == dupStructFound)
-        // Dictionary decoding follows last-write-wins (matching JSONValue.decode & JSONSerialization).
-        #expect(try popDec.decode([String: Int].self, from: dupData) == ["a": 2])
+        // PopJSONDecoder resolves first occurrence consistently across structs and Dictionaries (matching Foundation.JSONDecoder),
+        // while JSONValue.decode retains the last occurrence (matching Foundation.JSONSerialization).
+        #expect(try popDec.decode([String: Int].self, from: dupData) == ["a": 1])
         #expect(try JSONValue.decodeObject(from: dupData) == ["a": .number(2)])
 
         struct EmptyStruct: Codable, Equatable {}
@@ -657,5 +658,195 @@ import Testing
             return
         }
         #expect(n2.bitPattern == (-0.0).bitPattern)
+    }
+
+    @Test func codableContractRetryRecoverySequentialContainersAndDuplicateKeys() throws {
+        // 1. UnkeyedDecodingContainer must NOT advance currentIndex on failed decode (both PopJSONDecoder & JSONValueDecoder).
+        struct MixedArray: Decodable, Equatable {
+            var values: [String] = []
+            init(from decoder: Decoder) throws {
+                var list = try decoder.unkeyedContainer()
+                while !list.isAtEnd {
+                    if let i = try? list.decode(Int.self) {
+                        values.append(String(i))
+                    } else if let obj = try? list.nestedContainer(keyedBy: DynamicCodingKey.self) {
+                        values.append("obj:\(try obj.decode(String.self, forKey: DynamicCodingKey("k")))")
+                    } else {
+                        values.append(try list.decode(String.self))
+                    }
+                }
+            }
+        }
+        struct DynamicCodingKey: CodingKey {
+            var stringValue: String
+            var intValue: Int? { nil }
+            init(_ s: String) { self.stringValue = s }
+            init?(stringValue: String) { self.stringValue = stringValue }
+            init?(intValue: Int) { return nil }
+        }
+        let mixedBytes = Data(#"["first","second",3,{"k":"ok"},"tail"]"#.utf8)
+        let mixedRef = try JSONDecoder().decode(MixedArray.self, from: mixedBytes)
+        #expect(mixedRef.values == ["first", "second", "3", "obj:ok", "tail"])
+        #expect(try PopJSONDecoder().decode(MixedArray.self, from: mixedBytes) == mixedRef)
+        let mixedTree = try JSONValue.decode(from: mixedBytes)
+        #expect(try JSONValueDecoder().decode(MixedArray.self, from: mixedTree) == mixedRef)
+
+        // 2. Sequential keyed and unkeyed containers on the same Encoder merge cleanly like Foundation.
+        struct FlatObject: Encodable {
+            struct Identity: Encodable { let id: Int }
+            struct Profile: Encodable { let name: String; let tags: [String] }
+            func encode(to encoder: Encoder) throws {
+                try Identity(id: 7).encode(to: encoder)
+                try Profile(name: "Ada", tags: ["swift", "json"]).encode(to: encoder)
+            }
+        }
+        let flatRef = try JSONValue.decode(from: JSONEncoder().encode(FlatObject()))
+        let flatPopBytes = try PopJSONEncoder().encode(FlatObject())
+        #expect(try JSONValue.decode(from: flatPopBytes) == flatRef)
+
+        struct FlatArray: Encodable {
+            func encode(to encoder: Encoder) throws {
+                var a = encoder.unkeyedContainer()
+                try a.encode(1)
+                var b = encoder.unkeyedContainer()
+                try b.encode(2)
+            }
+        }
+        let flatArrBytes = try PopJSONEncoder().encode(FlatArray())
+        #expect(try PopJSONDecoder().decode([Int].self, from: flatArrBytes) == [1, 2])
+
+        // 3. Conflicting or non-LIFO interleaved encoder containers fail closed (never emit invalid JSON).
+        struct KeyedThenUnkeyed: Encodable {
+            enum K: String, CodingKey { case a }
+            func encode(to encoder: Encoder) throws {
+                var k = encoder.container(keyedBy: K.self)
+                try k.encode(1, forKey: .a)
+                var u = encoder.unkeyedContainer()
+                try u.encode(2)
+            }
+        }
+        #expect(throws: EncodingError.self) { _ = try PopJSONEncoder().encode(KeyedThenUnkeyed()) }
+
+        struct DoubleSingleValue: Encodable {
+            func encode(to encoder: Encoder) throws {
+                var s = encoder.singleValueContainer()
+                try s.encode(1)
+                try s.encode(2)
+            }
+        }
+        #expect(throws: EncodingError.self) { _ = try PopJSONEncoder().encode(DoubleSingleValue()) }
+
+        struct InterleavedNonLIFO: Encodable {
+            enum K: String, CodingKey { case a, b, x, y }
+            func encode(to encoder: Encoder) throws {
+                var root = encoder.container(keyedBy: K.self)
+                var first = root.nestedContainer(keyedBy: K.self, forKey: .a)
+                try first.encode(1, forKey: .x)
+                var second = root.nestedContainer(keyedBy: K.self, forKey: .b)
+                try second.encode(2, forKey: .y)
+                try first.encode(3, forKey: .y) // stale closed container!
+            }
+        }
+        #expect(throws: EncodingError.self) { _ = try PopJSONEncoder().encode(InterleavedNonLIFO()) }
+
+        struct StaleSuperEncoder: Encodable {
+            enum K: String, CodingKey { case a, b }
+            func encode(to encoder: Encoder) throws {
+                var root = encoder.container(keyedBy: K.self)
+                let s1 = root.superEncoder(forKey: .a)
+                let s2 = root.superEncoder(forKey: .b)
+                var c2 = s2.container(keyedBy: K.self)
+                try c2.encode(2, forKey: .b)
+                var c1 = s1.container(keyedBy: K.self)
+                try c1.encode(1, forKey: .a) // stale superEncoder!
+            }
+        }
+        #expect(throws: EncodingError.self) { _ = try PopJSONEncoder().encode(StaleSuperEncoder()) }
+
+        // Unused superEncoder emits empty object `{}` rather than corrupt `"super":}`.
+        struct UnusedSuper: Encodable {
+            enum K: String, CodingKey { case a, b }
+            func encode(to encoder: Encoder) throws {
+                var root = encoder.container(keyedBy: K.self)
+                _ = root.superEncoder(forKey: .a)
+                try root.encode(1, forKey: .b)
+            }
+        }
+        let unusedSuperBytes = try PopJSONEncoder().encode(UnusedSuper())
+        #expect(try JSONValue.decode(from: unusedSuperBytes) == .object(["a": .object([:]), "b": .number(1)]))
+
+        // 4. Transactional error recovery: caught encoding errors leave zero dangling keys or corrupt JSON.
+        struct PartialFailChild: Encodable {
+            enum K: String, CodingKey { case ok, bad }
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: K.self)
+                try c.encode("partial", forKey: .ok)
+                try c.encode(Double.infinity, forKey: .bad)
+            }
+        }
+        struct RecoverStruct: Encodable {
+            enum K: String, CodingKey { case score, nested, title }
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: K.self)
+                do { try c.encode(Double.nan, forKey: .score) }
+                catch { try c.encodeNil(forKey: .score) }
+                do { try c.encode(PartialFailChild(), forKey: .nested) }
+                catch { try c.encodeNil(forKey: .nested) }
+                try c.encode("test", forKey: .title)
+            }
+        }
+        let recRef = try JSONValue.decode(from: JSONEncoder().encode(RecoverStruct()))
+        let recPopBytes = try PopJSONEncoder().encode(RecoverStruct())
+        #expect(try JSONValue.decode(from: recPopBytes) == recRef)
+
+        struct RecoverArray: Encodable {
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.unkeyedContainer()
+                do { try c.encode(Double.nan) } catch { try c.encodeNil() }
+                do { try c.encode(PartialFailChild()) } catch { try c.encode("fallback") }
+                try c.encode(42)
+            }
+        }
+        let recArrBytes = try PopJSONEncoder().encode(RecoverArray())
+        #expect(try JSONValue.decode(from: recArrBytes) == .array([.null, .string("fallback"), .number(42)]))
+
+        // 5. Deterministic first-occurrence duplicate key policy across field orders, repeated reads, escaped keys, and >32-key objects.
+        struct OrderA: Decodable { let id: Int; let value: Int }
+        struct OrderB: Decodable { let value: Int; let id: Int }
+        struct FourReads: Decodable {
+            enum K: String, CodingKey { case value }
+            let reads: [Int]
+            let allKeyCount: Int
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: K.self)
+                allKeyCount = c.allKeys.count
+                reads = try (0..<4).map { _ in try c.decode(Int.self, forKey: .value) }
+            }
+        }
+        for rawDup in [#"{"value":1,"id":7,"value":2}"#, #"{"val\u0075e":1,"id":7,"value":2}"#, #"{"value":1,"id":7,"val\u0075e":2}"#] {
+            let d = Data(rawDup.utf8)
+            #expect(try PopJSONDecoder().decode(OrderA.self, from: d).value == 1)
+            #expect(try PopJSONDecoder().decode(OrderB.self, from: d).value == 1)
+            let four = try PopJSONDecoder().decode(FourReads.self, from: d)
+            #expect(four.reads == [1, 1, 1, 1])
+            #expect(four.allKeyCount == 1)
+            #expect(try PopJSONDecoder().decode([String: Int].self, from: d) == ["value": 1, "id": 7])
+        }
+
+        // Large object (> 32 keys, exercises open-addressed hash table path & high-bit hashes) with duplicates and escaped duplicate.
+        var bigPairs = (0..<512).map { "\"key_\($0)\":\($0)" }
+        bigPairs.append("\"key_0\":999")
+        bigPairs.append("\"key_\\u0031\":888")
+        let bigDupData = Data(("{" + bigPairs.joined(separator: ",") + "}").utf8)
+        struct BigProbe: Decodable { let key_511: Int; let key_0: Int; let key_1: Int }
+        let bigStruct = try PopJSONDecoder().decode(BigProbe.self, from: bigDupData)
+        #expect(bigStruct.key_0 == 0)
+        #expect(bigStruct.key_1 == 1)
+        #expect(bigStruct.key_511 == 511)
+        let bigDict = try PopJSONDecoder().decode([String: Int].self, from: bigDupData)
+        #expect(bigDict.count == 512)
+        #expect(bigDict["key_0"] == 0)
+        #expect(bigDict["key_1"] == 1)
+        #expect(bigDict["key_511"] == 511)
     }
 }

@@ -175,10 +175,24 @@ private func fastBytesEqual(_ lhs: UnsafePointer<UInt8>, _ rhs: UnsafePointer<UI
     return memcmp(lhs, rhs, count) == 0
 }
 
+@inline(__always)
+private func hashUTF8Bytes(_ ptr: UnsafePointer<UInt8>?, count: Int) -> UInt64 {
+    var h: UInt64 = 0xCBF2_9CE4_8422_2325
+    guard let ptr, count > 0 else { return h }
+    var i = 0
+    while i < count {
+        h ^= UInt64(ptr[i])
+        h &*= 0x0000_0100_0000_01B3
+        i &+= 1
+    }
+    return h ^ (h &>> 33)
+}
+
 // MARK: - Stack-Hosted Raw Backing Tape (Zero ARC / Zero Exclusivity / Zero Bounds Checks)
 
 private struct JSONTape {
     static let inlineHintCount = 32
+    static let smallObjectKeyThreshold = 64
 
     let base: UnsafePointer<UInt8>
     let byteCount: Int
@@ -191,6 +205,9 @@ private struct JSONTape {
     var overflowHintsCapacity: Int = 0
     private var dynamicScratch: UnsafeMutablePointer<UInt8>? = nil
     private var dynamicScratchCap: Int = 0
+    private var keyTableList: UnsafeMutablePointer<UnsafeMutablePointer<Int32>>? = nil
+    private var keyTableCount: Int = 0
+    private var keyTableCap: Int = 0
 
     init(
         base: UnsafePointer<UInt8>,
@@ -222,6 +239,106 @@ private struct JSONTape {
             free(dyn)
             dynamicScratch = nil
         }
+        if let list = keyTableList {
+            for i in 0..<keyTableCount {
+                free(list[i])
+            }
+            free(list)
+            keyTableList = nil
+            keyTableCount = 0
+            keyTableCap = 0
+        }
+    }
+
+    @inline(never)
+    private mutating func registerKeyTable(_ table: UnsafeMutablePointer<Int32>) {
+        if keyTableCount == keyTableCap {
+            let newCap = max(4, keyTableCap &* 2)
+            let bytes = newCap &* MemoryLayout<UnsafeMutablePointer<Int32>>.stride
+            let raw: UnsafeMutableRawPointer?
+            if let existing = keyTableList {
+                raw = realloc(existing, bytes)
+            } else {
+                raw = malloc(bytes)
+            }
+            guard let raw else { fatalError("JSONTape key table list allocation failed") }
+            keyTableList = raw.assumingMemoryBound(to: UnsafeMutablePointer<Int32>.self)
+            keyTableCap = newCap
+        }
+        keyTableList![keyTableCount] = table
+        keyTableCount &+= 1
+    }
+
+    @inline(never)
+    mutating func buildKeyTable(
+        objectIndex: Int,
+        endIndex: Int,
+        memberCount: Int
+    ) -> (table: UnsafeMutablePointer<Int32>, mask: Int, hadDuplicates: Bool) {
+        var tableSize = 64
+        let minSlots = max(64, memberCount &* 2)
+        while tableSize < minSlots {
+            let (doubled, ov) = tableSize.multipliedReportingOverflow(by: 2)
+            if ov { fatalError("JSONTape key table size overflow") }
+            tableSize = doubled
+        }
+        let (byteSize, ov) = tableSize.multipliedReportingOverflow(by: MemoryLayout<Int32>.stride)
+        guard !ov, let raw = malloc(byteSize) else {
+            fatalError("JSONTape key table allocation failed")
+        }
+        memset(raw, 0xFF, byteSize)
+        let table = raw.assumingMemoryBound(to: Int32.self)
+        registerKeyTable(table)
+        let mask = tableSize &- 1
+        var hadDuplicates = false
+
+        var cur = objectIndex &+ 1
+        while cur < endIndex {
+            let entry = entries[cur]
+            let hash: UInt64
+            if entry.flags == 0 {
+                let len = Int(entry.b)
+                let ptr = len > 0 ? base.advanced(by: Int(entry.a)) : nil
+                hash = hashUTF8Bytes(ptr, count: len)
+                var slot = Int(truncatingIfNeeded: hash) & mask
+                while true {
+                    let existing = Int(table[slot])
+                    if existing < 0 {
+                        table[slot] = Int32(cur)
+                        break
+                    }
+                    if keyEquals(at: existing, utf8Base: ptr, length: len, length32: entry.b, aux: entry.aux) {
+                        hadDuplicates = true
+                        break
+                    }
+                    slot = (slot &+ 1) & mask
+                }
+            } else if var decoded = try? decodeEscapedString(start: Int(entry.a), length: Int(entry.b)) {
+                decoded.withUTF8 { utf8 in
+                    let len = utf8.count
+                    let first: UInt8 = len > 0 ? utf8[0] : 0
+                    let last: UInt8 = len > 0 ? utf8[len &- 1] : 0
+                    let aux = len > 0 ? (UInt16(first) | (UInt16(last) &<< 8)) : 0
+                    let len32 = Int32(len)
+                    let utf8Base = utf8.baseAddress
+                    var slot = Int(truncatingIfNeeded: hashUTF8Bytes(utf8Base, count: len)) & mask
+                    while true {
+                        let existing = Int(table[slot])
+                        if existing < 0 {
+                            table[slot] = Int32(cur)
+                            break
+                        }
+                        if keyEquals(at: existing, utf8Base: utf8Base, length: len, length32: len32, aux: aux) {
+                            hadDuplicates = true
+                            break
+                        }
+                        slot = (slot &+ 1) & mask
+                    }
+                }
+            }
+            cur = nextIndex(after: cur &+ 1)
+        }
+        return (table, mask, hadDuplicates)
     }
 
     @inline(__always)
@@ -995,8 +1112,29 @@ private struct PopTapeDecoder: Decoder {
                 .init(codingPath: codingPath, debugDescription: "Expected JSON object")
             )
         }
-        let hintPtr = tape.pointee.hintPointer(forDepth: depth)
-        hintPtr.pointee = index &+ 1
+        let memberCount = Int(entry.a)
+        let hintPtr: UnsafeMutablePointer<Int>?
+        let keyTable: UnsafeMutablePointer<Int32>?
+        let keyTableMask: Int
+        let hasDuplicates: Bool
+        if memberCount > JSONTape.smallObjectKeyThreshold {
+            let hp = tape.pointee.hintPointer(forDepth: depth)
+            hp.pointee = index &+ 1
+            let built = tape.pointee.buildKeyTable(
+                objectIndex: index,
+                endIndex: Int(entry.b),
+                memberCount: memberCount
+            )
+            hintPtr = hp
+            keyTable = built.table
+            keyTableMask = built.mask
+            hasDuplicates = built.hadDuplicates
+        } else {
+            hintPtr = nil
+            keyTable = nil
+            keyTableMask = 0
+            hasDuplicates = false
+        }
         return KeyedDecodingContainer(PopTapeKeyedDecodingContainer<Key>(
             tape: tape,
             objectIndex: index,
@@ -1004,6 +1142,9 @@ private struct PopTapeDecoder: Decoder {
             bloom: entry.aux,
             depth: depth,
             hintPtr: hintPtr,
+            keyTable: keyTable,
+            keyTableMask: keyTableMask,
+            hasDuplicates: hasDuplicates,
             dateStrategy: dateStrategy,
             dataStrategy: dataStrategy
         ))
@@ -1291,7 +1432,10 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
     let endIndex: Int
     let bloom: UInt16
     let depth: Int
-    let hintPtr: UnsafeMutablePointer<Int>
+    let hintPtr: UnsafeMutablePointer<Int>?
+    let keyTable: UnsafeMutablePointer<Int32>?
+    let keyTableMask: Int
+    let hasDuplicates: Bool
     let dateStrategy: PopJSONDecoder.DateDecodingStrategy
     let dataStrategy: PopJSONDecoder.DataDecodingStrategy
     var codingPath: [any CodingKey] { [] }
@@ -1299,14 +1443,50 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
     var allKeys: [Key] {
         var keys: [Key] = []
         keys.reserveCapacity(Int(tape.pointee.entries[objectIndex].a))
+        let needDedup = keyTable == nil || hasDuplicates
         var cur = objectIndex &+ 1
         while cur < endIndex {
             if let name = try? tape.pointee.decodeString(at: cur), let k = Key(stringValue: name) {
-                keys.append(k)
+                if !needDedup || findValueIndex(forKey: name) == (cur &+ 1) {
+                    keys.append(k)
+                }
             }
             cur = tape.pointee.nextIndex(after: cur &+ 1)
         }
         return keys
+    }
+
+    @inline(never)
+    private func findValueIndexHashed(
+        table: UnsafeMutablePointer<Int32>,
+        utf8Base: UnsafePointer<UInt8>?,
+        length len: Int,
+        length32 len32: Int32,
+        aux: UInt16
+    ) -> Int? {
+        let firstKeyIdx = objectIndex &+ 1
+        if !hasDuplicates, let hp = hintPtr {
+            // Fast sequential hit for unique large objects (e.g. Dictionary decoding in tape order).
+            let saved = hp.pointee
+            if saved >= firstKeyIdx && saved < endIndex
+                && tape.pointee.keyEquals(at: saved, utf8Base: utf8Base, length: len, length32: len32, aux: aux) {
+                let valIdx = saved &+ 1
+                let next = tape.pointee.nextIndex(after: valIdx)
+                hp.pointee = next < endIndex ? next : firstKeyIdx
+                return valIdx
+            }
+        }
+        var slot = Int(truncatingIfNeeded: hashUTF8Bytes(utf8Base, count: len)) & keyTableMask
+        while true {
+            let keyIdx = Int(table[slot])
+            if keyIdx < 0 {
+                return nil
+            }
+            if tape.pointee.keyEquals(at: keyIdx, utf8Base: utf8Base, length: len, length32: len32, aux: aux) {
+                return keyIdx &+ 1
+            }
+            slot = (slot &+ 1) & keyTableMask
+        }
     }
 
     @inline(__always)
@@ -1326,24 +1506,16 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
             let aux = len > 0 ? (UInt16(first) | (UInt16(last) &<< 8)) : 0
             let utf8Base = utf8.baseAddress
 
-            let saved = hintPtr.pointee
-            let start = (saved >= firstKeyIdx && saved < endIndex) ? saved : firstKeyIdx
-            var cur = start
+            if let table = keyTable {
+                return findValueIndexHashed(table: table, utf8Base: utf8Base, length: len, length32: len32, aux: aux)
+            }
+
+            // Small objects (<= 64 keys): tight linear scan from firstKeyIdx guarantees
+            // deterministic first-occurrence matching with zero hint/wrap overhead.
+            var cur = firstKeyIdx
             while cur < endIndex {
                 let valIdx = cur &+ 1
                 if tape.pointee.keyEquals(at: cur, utf8Base: utf8Base, length: len, length32: len32, aux: aux) {
-                    let next = tape.pointee.nextIndex(after: valIdx)
-                    hintPtr.pointee = next < endIndex ? next : firstKeyIdx
-                    return valIdx
-                }
-                cur = tape.pointee.nextIndex(after: valIdx)
-            }
-            cur = firstKeyIdx
-            while cur < start {
-                let valIdx = cur &+ 1
-                if tape.pointee.keyEquals(at: cur, utf8Base: utf8Base, length: len, length32: len32, aux: aux) {
-                    let next = tape.pointee.nextIndex(after: valIdx)
-                    hintPtr.pointee = next < endIndex ? next : firstKeyIdx
                     return valIdx
                 }
                 cur = tape.pointee.nextIndex(after: valIdx)
@@ -1552,27 +1724,33 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
     var isAtEnd: Bool { tapeCursor >= endIndex }
 
     @inline(__always)
-    private mutating func nextValueIndex() throws -> Int {
+    private func peekValueIndex() throws -> Int {
         guard tapeCursor < endIndex else {
             throw DecodingError.valueNotFound(
                 Any.self,
                 .init(codingPath: codingPath, debugDescription: "Unkeyed container is at end")
             )
         }
-        let idx = tapeCursor
+        return tapeCursor
+    }
+
+    @inline(__always)
+    private mutating func advanceCursor(past idx: Int) {
         tapeCursor = tape.pointee.nextIndex(after: idx)
         currentIndex &+= 1
-        return idx
+    }
+
+    @inline(__always)
+    private mutating func decodeCurrent<R>(_ body: (UnsafeMutablePointer<JSONTape>, Int) throws -> R) throws -> R {
+        let idx = try peekValueIndex()
+        let result = try body(tape, idx)
+        advanceCursor(past: idx)
+        return result
     }
 
     mutating func decodeNil() throws -> Bool {
-        guard tapeCursor < endIndex else {
-            throw DecodingError.valueNotFound(
-                Any.self,
-                .init(codingPath: codingPath, debugDescription: "Unkeyed container is at end")
-            )
-        }
-        if tape.pointee.entries[tapeCursor].tag == .null {
+        let idx = try peekValueIndex()
+        if tape.pointee.entries[idx].tag == .null {
             tapeCursor &+= 1
             currentIndex &+= 1
             return true
@@ -1581,38 +1759,39 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
     }
 
     mutating func decode(_ type: Bool.Type) throws -> Bool {
-        let idx = try nextValueIndex()
-        let tag = tape.pointee.entries[idx].tag
-        if tag == .boolTrue { return true }
-        if tag == .boolFalse { return false }
-        throw DirectJSONError.typeMismatch(expected: "Bool")
+        try decodeCurrent { tape, idx in
+            let tag = tape.pointee.entries[idx].tag
+            if tag == .boolTrue { return true }
+            if tag == .boolFalse { return false }
+            throw DirectJSONError.typeMismatch(expected: "Bool")
+        }
     }
 
     mutating func decode(_ type: String.Type) throws -> String {
-        try tape.pointee.decodeString(at: try nextValueIndex())
+        try decodeCurrent { try $0.pointee.decodeString(at: $1) }
     }
 
     mutating func decode(_ type: Double.Type) throws -> Double {
-        try tape.pointee.decodeDouble(at: try nextValueIndex())
+        try decodeCurrent { try $0.pointee.decodeDouble(at: $1) }
     }
 
     mutating func decode(_ type: Float.Type) throws -> Float {
-        try tape.pointee.decodeFloat(at: try nextValueIndex())
+        try decodeCurrent { try $0.pointee.decodeFloat(at: $1) }
     }
 
-    mutating func decode(_ type: Int.Type) throws -> Int { try tape.pointee.decodeSigned(Int.self, at: try nextValueIndex()) }
-    mutating func decode(_ type: Int8.Type) throws -> Int8 { try tape.pointee.decodeSigned(Int8.self, at: try nextValueIndex()) }
-    mutating func decode(_ type: Int16.Type) throws -> Int16 { try tape.pointee.decodeSigned(Int16.self, at: try nextValueIndex()) }
-    mutating func decode(_ type: Int32.Type) throws -> Int32 { try tape.pointee.decodeSigned(Int32.self, at: try nextValueIndex()) }
-    mutating func decode(_ type: Int64.Type) throws -> Int64 { try tape.pointee.decodeInt64(at: try nextValueIndex()) }
-    mutating func decode(_ type: UInt.Type) throws -> UInt { try tape.pointee.decodeUnsigned(UInt.self, at: try nextValueIndex()) }
-    mutating func decode(_ type: UInt8.Type) throws -> UInt8 { try tape.pointee.decodeUnsigned(UInt8.self, at: try nextValueIndex()) }
-    mutating func decode(_ type: UInt16.Type) throws -> UInt16 { try tape.pointee.decodeUnsigned(UInt16.self, at: try nextValueIndex()) }
-    mutating func decode(_ type: UInt32.Type) throws -> UInt32 { try tape.pointee.decodeUnsigned(UInt32.self, at: try nextValueIndex()) }
-    mutating func decode(_ type: UInt64.Type) throws -> UInt64 { try tape.pointee.decodeUInt64(at: try nextValueIndex()) }
+    mutating func decode(_ type: Int.Type) throws -> Int { try decodeCurrent { try $0.pointee.decodeSigned(Int.self, at: $1) } }
+    mutating func decode(_ type: Int8.Type) throws -> Int8 { try decodeCurrent { try $0.pointee.decodeSigned(Int8.self, at: $1) } }
+    mutating func decode(_ type: Int16.Type) throws -> Int16 { try decodeCurrent { try $0.pointee.decodeSigned(Int16.self, at: $1) } }
+    mutating func decode(_ type: Int32.Type) throws -> Int32 { try decodeCurrent { try $0.pointee.decodeSigned(Int32.self, at: $1) } }
+    mutating func decode(_ type: Int64.Type) throws -> Int64 { try decodeCurrent { try $0.pointee.decodeInt64(at: $1) } }
+    mutating func decode(_ type: UInt.Type) throws -> UInt { try decodeCurrent { try $0.pointee.decodeUnsigned(UInt.self, at: $1) } }
+    mutating func decode(_ type: UInt8.Type) throws -> UInt8 { try decodeCurrent { try $0.pointee.decodeUnsigned(UInt8.self, at: $1) } }
+    mutating func decode(_ type: UInt16.Type) throws -> UInt16 { try decodeCurrent { try $0.pointee.decodeUnsigned(UInt16.self, at: $1) } }
+    mutating func decode(_ type: UInt32.Type) throws -> UInt32 { try decodeCurrent { try $0.pointee.decodeUnsigned(UInt32.self, at: $1) } }
+    mutating func decode(_ type: UInt64.Type) throws -> UInt64 { try decodeCurrent { try $0.pointee.decodeUInt64(at: $1) } }
 
     mutating func decode<T: Decodable>(_ type: T.Type) throws -> T {
-        let idx = try nextValueIndex()
+        let idx = try peekValueIndex()
         let decoder = PopTapeDecoder(
             tape: tape,
             index: idx,
@@ -1620,13 +1799,15 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
             dateStrategy: dateStrategy,
             dataStrategy: dataStrategy
         )
-        return try decoder.unbox(type, at: idx)
+        let result = try decoder.unbox(type, at: idx)
+        advanceCursor(past: idx)
+        return result
     }
 
     mutating func nestedContainer<NestedKey: CodingKey>(
         keyedBy type: NestedKey.Type
     ) throws -> KeyedDecodingContainer<NestedKey> {
-        let idx = try nextValueIndex()
+        let idx = try peekValueIndex()
         let decoder = PopTapeDecoder(
             tape: tape,
             index: idx,
@@ -1634,11 +1815,13 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
             dateStrategy: dateStrategy,
             dataStrategy: dataStrategy
         )
-        return try decoder.container(keyedBy: type)
+        let result = try decoder.container(keyedBy: type)
+        advanceCursor(past: idx)
+        return result
     }
 
     mutating func nestedUnkeyedContainer() throws -> any UnkeyedDecodingContainer {
-        let idx = try nextValueIndex()
+        let idx = try peekValueIndex()
         let decoder = PopTapeDecoder(
             tape: tape,
             index: idx,
@@ -1646,11 +1829,14 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
             dateStrategy: dateStrategy,
             dataStrategy: dataStrategy
         )
-        return try decoder.unkeyedContainer()
+        let result = try decoder.unkeyedContainer()
+        advanceCursor(past: idx)
+        return result
     }
 
     mutating func superDecoder() throws -> any Decoder {
-        let idx = try nextValueIndex()
+        let idx = try peekValueIndex()
+        advanceCursor(past: idx)
         return PopTapeDecoder(
             tape: tape,
             index: idx,

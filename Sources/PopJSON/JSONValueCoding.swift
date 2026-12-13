@@ -457,15 +457,21 @@ private struct JSONValueUnkeyedDecoding: UnkeyedDecodingContainer {
 
     private var path: [any CodingKey] { codingPath + [JSONValueIndexKey(currentIndex)] }
 
-    private mutating func next(_ type: Any.Type) throws -> JSONValue {
+    private func peek(_ type: Any.Type) throws -> JSONValue {
         guard !isAtEnd else {
             throw DecodingError.valueNotFound(type, DecodingError.Context(
                 codingPath: path,
                 debugDescription: "Unkeyed container is at end."
             ))
         }
-        defer { currentIndex += 1 }
         return array[currentIndex]
+    }
+
+    private mutating func decodeCurrent<R>(_ type: Any.Type, _ body: (JSONValue, [any CodingKey]) throws -> R) throws -> R {
+        let value = try peek(type)
+        let result = try body(value, path)
+        currentIndex += 1
+        return result
     }
 
     mutating func decodeNil() throws -> Bool {
@@ -480,40 +486,39 @@ private struct JSONValueUnkeyedDecoding: UnkeyedDecodingContainer {
         return true
     }
 
-    mutating func decode(_ type: Bool.Type) throws -> Bool { let path = path; return try decodeBool(next(type), path) }
-    mutating func decode(_ type: String.Type) throws -> String { let path = path; return try decodeString(next(type), path) }
-    mutating func decode(_ type: Double.Type) throws -> Double { let path = path; return try decodeFloating(next(type), as: type, path) }
-    mutating func decode(_ type: Float.Type) throws -> Float { let path = path; return try decodeFloating(next(type), as: type, path) }
-    mutating func decode(_ type: Int.Type) throws -> Int { let path = path; return try decodeInteger(next(type), as: type, path) }
-    mutating func decode(_ type: Int8.Type) throws -> Int8 { let path = path; return try decodeInteger(next(type), as: type, path) }
-    mutating func decode(_ type: Int16.Type) throws -> Int16 { let path = path; return try decodeInteger(next(type), as: type, path) }
-    mutating func decode(_ type: Int32.Type) throws -> Int32 { let path = path; return try decodeInteger(next(type), as: type, path) }
-    mutating func decode(_ type: Int64.Type) throws -> Int64 { let path = path; return try decodeInteger(next(type), as: type, path) }
-    mutating func decode(_ type: UInt.Type) throws -> UInt { let path = path; return try decodeInteger(next(type), as: type, path) }
-    mutating func decode(_ type: UInt8.Type) throws -> UInt8 { let path = path; return try decodeInteger(next(type), as: type, path) }
-    mutating func decode(_ type: UInt16.Type) throws -> UInt16 { let path = path; return try decodeInteger(next(type), as: type, path) }
-    mutating func decode(_ type: UInt32.Type) throws -> UInt32 { let path = path; return try decodeInteger(next(type), as: type, path) }
-    mutating func decode(_ type: UInt64.Type) throws -> UInt64 { let path = path; return try decodeInteger(next(type), as: type, path) }
+    mutating func decode(_ type: Bool.Type) throws -> Bool { try decodeCurrent(type) { try decodeBool($0, $1) } }
+    mutating func decode(_ type: String.Type) throws -> String { try decodeCurrent(type) { try decodeString($0, $1) } }
+    mutating func decode(_ type: Double.Type) throws -> Double { try decodeCurrent(type) { try decodeFloating($0, as: type, $1) } }
+    mutating func decode(_ type: Float.Type) throws -> Float { try decodeCurrent(type) { try decodeFloating($0, as: type, $1) } }
+    mutating func decode(_ type: Int.Type) throws -> Int { try decodeCurrent(type) { try decodeInteger($0, as: type, $1) } }
+    mutating func decode(_ type: Int8.Type) throws -> Int8 { try decodeCurrent(type) { try decodeInteger($0, as: type, $1) } }
+    mutating func decode(_ type: Int16.Type) throws -> Int16 { try decodeCurrent(type) { try decodeInteger($0, as: type, $1) } }
+    mutating func decode(_ type: Int32.Type) throws -> Int32 { try decodeCurrent(type) { try decodeInteger($0, as: type, $1) } }
+    mutating func decode(_ type: Int64.Type) throws -> Int64 { try decodeCurrent(type) { try decodeInteger($0, as: type, $1) } }
+    mutating func decode(_ type: UInt.Type) throws -> UInt { try decodeCurrent(type) { try decodeInteger($0, as: type, $1) } }
+    mutating func decode(_ type: UInt8.Type) throws -> UInt8 { try decodeCurrent(type) { try decodeInteger($0, as: type, $1) } }
+    mutating func decode(_ type: UInt16.Type) throws -> UInt16 { try decodeCurrent(type) { try decodeInteger($0, as: type, $1) } }
+    mutating func decode(_ type: UInt32.Type) throws -> UInt32 { try decodeCurrent(type) { try decodeInteger($0, as: type, $1) } }
+    mutating func decode(_ type: UInt64.Type) throws -> UInt64 { try decodeCurrent(type) { try decodeInteger($0, as: type, $1) } }
     mutating func decode<T: Decodable>(_ type: T.Type) throws -> T {
-        let path = path
-        return try JSONValueDecoding.unbox(next(type), as: type, codingPath: path)
+        try decodeCurrent(type) { try JSONValueDecoding.unbox($0, as: type, codingPath: $1) }
     }
 
     mutating func nestedContainer<NestedKey: CodingKey>(
         keyedBy type: NestedKey.Type
     ) throws -> KeyedDecodingContainer<NestedKey> {
-        let path = path
-        return try JSONValueDecoding(value: next(type), codingPath: path).container(keyedBy: type)
+        try decodeCurrent(type) { try JSONValueDecoding(value: $0, codingPath: $1).container(keyedBy: type) }
     }
 
     mutating func nestedUnkeyedContainer() throws -> any UnkeyedDecodingContainer {
-        let path = path
-        return try JSONValueDecoding(value: next([JSONValue].self), codingPath: path).unkeyedContainer()
+        try decodeCurrent([JSONValue].self) { try JSONValueDecoding(value: $0, codingPath: $1).unkeyedContainer() }
     }
 
     mutating func superDecoder() throws -> any Decoder {
-        let path = path
-        return JSONValueDecoding(value: try next(JSONValue.self), codingPath: path)
+        let value = try peek(JSONValue.self)
+        let p = path
+        currentIndex += 1
+        return JSONValueDecoding(value: value, codingPath: p)
     }
 }
 
