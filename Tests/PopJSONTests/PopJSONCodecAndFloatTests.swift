@@ -1195,4 +1195,232 @@ import Testing
             }
         }
     }
+
+    @Test("v1.1.5 review regressions: Decimal NaN range, sibling codingPath arena, numeric CodingKey.intValue, non-finite matrix/float paths, O(n) wide-object overwrite compaction")
+    func review115Regressions() throws {
+        // 1. JSONValueDecoder Decimal precision and out-of-range rejection (never silently NaN).
+        struct Quote: Codable, Equatable { let price: Decimal }
+        for raw in ["0.1", "19.99", "12.5", "1e-120", "1e-200", "1e200", "-1e200"] {
+            let data = Data("{\"price\":\(raw)}".utf8)
+            let val = try JSONValue.decode(from: data)
+            let popRes = try? PopJSONDecoder().decode(Quote.self, from: data)
+            let treeRes = try? JSONValueDecoder().decode(Quote.self, from: val)
+            #expect(treeRes?.price.isNaN != true)
+            #expect(popRes?.price.isNaN != true)
+            #expect((treeRes != nil) == (popRes != nil))
+            if let p = popRes, let t = treeRes {
+                #expect(t == p)
+            }
+        }
+        // Explicitly assert 19.99 stays exact (no BinaryFloatingPoint drift) and 1e200 throws dataCorrupted.
+        let exact1999 = try JSONValueDecoder().decode(Quote.self, from: JSONValue.decode(from: Data(#"{"price":19.99}"#.utf8)))
+        #expect(exact1999.price == Decimal(string: "19.99", locale: Locale(identifier: "en_US_POSIX")))
+        for oob in ["1e-200", "1e200", "-1e200"] {
+            let val = try JSONValue.decode(from: Data("{\"price\":\(oob)}".utf8))
+            var gotCorrupted = false
+            do { _ = try JSONValueDecoder().decode(Quote.self, from: val) }
+            catch DecodingError.dataCorrupted(let ctx) {
+                gotCorrupted = ctx.codingPath.map(\.stringValue) == ["price"]
+            }
+            #expect(gotCorrupted)
+        }
+
+        // 2. Sibling nested containers (object and array) keep independent codingPaths without cross-talk.
+        enum SibKey: String, CodingKey { case left, right, name }
+        struct PathLabel: Decodable {
+            let trace: String
+            init(from decoder: Decoder) throws {
+                let p = decoder.codingPath.map(\.stringValue).joined(separator: "/")
+                trace = try p + "=" + decoder.singleValueContainer().decode(String.self)
+            }
+        }
+        struct ObjectSiblings: Decodable {
+            let trace: [String]
+            init(from decoder: Decoder) throws {
+                let root = try decoder.container(keyedBy: SibKey.self)
+                let a = try root.nestedContainer(keyedBy: SibKey.self, forKey: .left)
+                let before = a.codingPath.map(\.stringValue).joined(separator: "/")
+                let b = try root.nestedContainer(keyedBy: SibKey.self, forKey: .right)
+                let after = a.codingPath.map(\.stringValue).joined(separator: "/")
+                let x = try a.decode(PathLabel.self, forKey: .name).trace
+                let y = try b.decode(PathLabel.self, forKey: .name).trace
+                var err = "none"
+                do { _ = try a.decode(Int.self, forKey: .name) }
+                catch DecodingError.typeMismatch(_, let ctx) {
+                    err = ctx.codingPath.map(\.stringValue).joined(separator: "/")
+                }
+                trace = [before, after, x, y, err]
+            }
+        }
+        let sibObjData = Data(#"{"left":{"name":"A"},"right":{"name":"B"}}"#.utf8)
+        let fSibObj = try JSONDecoder().decode(ObjectSiblings.self, from: sibObjData).trace
+        let pSibObj = try PopJSONDecoder().decode(ObjectSiblings.self, from: sibObjData).trace
+        #expect(pSibObj == fSibObj)
+        #expect(pSibObj == ["left", "left", "left/name=A", "right/name=B", "left/name"])
+
+        struct ArraySiblings: Decodable {
+            let trace: [String]
+            init(from decoder: Decoder) throws {
+                var root = try decoder.unkeyedContainer()
+                let a = try root.nestedContainer(keyedBy: SibKey.self)
+                let b = try root.nestedContainer(keyedBy: SibKey.self)
+                trace = [
+                    try a.decode(PathLabel.self, forKey: .name).trace,
+                    try b.decode(PathLabel.self, forKey: .name).trace,
+                ]
+            }
+        }
+        let sibArrData = Data(#"[{"name":"A"},{"name":"B"}]"#.utf8)
+        let fSibArr = try JSONDecoder().decode(ArraySiblings.self, from: sibArrData).trace
+        let pSibArr = try PopJSONDecoder().decode(ArraySiblings.self, from: sibArrData).trace
+        #expect(pSibArr == fSibArr)
+        #expect(pSibArr == ["Index 0/name=A", "Index 1/name=B"])
+
+        // Overflow path-node arena (> 64 simultaneously live sibling nested containers).
+        struct ManySiblings: Decodable {
+            let paths: [String]
+            init(from decoder: Decoder) throws {
+                var arr = try decoder.unkeyedContainer()
+                var containers: [KeyedDecodingContainer<SibKey>] = []
+                while !arr.isAtEnd {
+                    containers.append(try arr.nestedContainer(keyedBy: SibKey.self))
+                }
+                var out: [String] = []
+                for c in containers {
+                    out.append(try c.decode(PathLabel.self, forKey: .name).trace)
+                }
+                paths = out
+            }
+        }
+        let manyJSON = "[" + (0..<80).map { "{\"name\":\"v\($0)\"}" }.joined(separator: ",") + "]"
+        let manyDecoded = try PopJSONDecoder().decode(ManySiblings.self, from: Data(manyJSON.utf8))
+        #expect(manyDecoded.paths.count == 80)
+        #expect(manyDecoded.paths[0] == "Index 0/name=v0")
+        #expect(manyDecoded.paths[79] == "Index 79/name=v79")
+
+        // 3. Integer-backed CodingKey preserves intValue across decode and encode.
+        enum IntField: Int, CodingKey { case name = 42 }
+        struct KeyIDCapture: Codable, Equatable {
+            let id: Int
+            init(from decoder: Decoder) throws {
+                id = decoder.codingPath.last?.intValue ?? -1
+            }
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.singleValueContainer()
+                try c.encode(encoder.codingPath.last?.intValue ?? -1)
+            }
+        }
+        struct IntKeyBox: Codable, Equatable {
+            let value: KeyIDCapture
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: IntField.self)
+                value = try c.decode(KeyIDCapture.self, forKey: .name)
+            }
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: IntField.self)
+                try c.encode(value, forKey: .name)
+            }
+        }
+        let keyData = try JSONEncoder().encode([IntField.name.stringValue: 17])
+        let fKeyBox = try JSONDecoder().decode(IntKeyBox.self, from: keyData)
+        let pKeyBox = try PopJSONDecoder().decode(IntKeyBox.self, from: keyData)
+        #expect(pKeyBox.value.id == 42)
+        #expect(pKeyBox == fKeyBox)
+        let fKeyOut = try JSONDecoder().decode([String: Int].self, from: JSONEncoder().encode(fKeyBox))
+        let pKeyOut = try JSONDecoder().decode([String: Int].self, from: PopJSONEncoder().encode(pKeyBox))
+        #expect(pKeyOut == fKeyOut)
+        #expect(pKeyOut[IntField.name.stringValue] == 42)
+
+        // 4. Non-finite float/double error codingPath parity with Foundation.
+        struct ScoreRow<T: Encodable>: Encodable { let scores: T }
+        func checkNonFiniteParity<T: Encodable>(_ value: T, expected: String) {
+            let row = ScoreRow(scores: value)
+            let pop = Self.captureEncodeInvalidPath { try PopJSONEncoder().encode(row) }
+            let fnd = Self.captureEncodeInvalidPath { try JSONEncoder().encode(row) }
+            #expect(pop == expected)
+            #expect(pop == fnd)
+        }
+        checkNonFiniteParity([1.0, Double.nan], expected: "invalid:scores")
+        checkNonFiniteParity([[1.0], [2.0, Double.infinity]], expected: "invalid:scores/Index 1")
+        checkNonFiniteParity([Float(1), Float.nan], expected: "invalid:scores")
+        checkNonFiniteParity(Double.infinity, expected: "invalid:scores")
+
+        // 5. Wide-object batch overwrite deferred compaction (in-order, reverse, repeated, nested, and post-overwrite rollback).
+        struct DynKey: CodingKey {
+            let stringValue: String
+            var intValue: Int? { nil }
+            init(_ s: String) { self.stringValue = s }
+            init(stringValue: String) { self.stringValue = stringValue }
+            init?(intValue: Int) { nil }
+        }
+        struct FailingChild: Encodable {
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: DynKey.self)
+                for i in 0..<24 {
+                    try c.encode(i, forKey: DynKey("child_\(i)"))
+                }
+                try c.encode(Double.nan, forKey: DynKey("boom"))
+            }
+        }
+        struct WideOverwriteDoc: Encodable {
+            let count: Int
+            let reverse: Bool
+            let reopen: Bool
+            let overwriteWithNested: Bool
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: DynKey.self)
+                for i in 0..<count {
+                    try c.encode(i, forKey: DynKey("k\(i)"))
+                }
+                if reopen {
+                    c = encoder.container(keyedBy: DynKey.self)
+                }
+                let indices: [Int] = reverse ? Array((0..<count).reversed()) : Array(0..<count)
+                for i in indices {
+                    try c.encode(i + 10_000, forKey: DynKey("k\(i)"))
+                }
+                // Triple-overwrite first, middle, and last keys plus optional nested overwrite & failing child rollback.
+                try c.encode(999_001, forKey: DynKey("k0"))
+                try c.encode(999_002, forKey: DynKey("k\(count / 2)"))
+                if overwriteWithNested {
+                    var nested = c.nestedContainer(keyedBy: DynKey.self, forKey: DynKey("k\(count - 1)"))
+                    try nested.encode(77, forKey: DynKey("inner"))
+                }
+                try c.encode(999_003, forKey: DynKey("k\(count - 1)"))
+                _ = try? c.encode(FailingChild(), forKey: DynKey("k1"))
+            }
+        }
+        for reverse in [false, true] {
+            for reopen in [false, true] {
+                let doc = WideOverwriteDoc(count: 256, reverse: reverse, reopen: reopen, overwriteWithNested: false)
+                let popData = try PopJSONEncoder().encode(doc)
+                let fndData = try JSONEncoder().encode(doc)
+                #expect(popData.filter { $0 == 0x3A }.count == 256)
+                let popParsed = try JSONDecoder().decode([String: Int].self, from: popData)
+                let fndParsed = try JSONDecoder().decode([String: Int].self, from: fndData)
+                #expect(popParsed == fndParsed)
+                #expect(popParsed["k0"] == 999_001)
+                #expect(popParsed["k1"] == 10_001)
+                #expect(popParsed["k128"] == 999_002)
+                #expect(popParsed["k255"] == 999_003)
+
+                // Also verify PopJSON handles overwriting a scalar with nestedContainer and back to scalar cleanly.
+                let nestedDoc = WideOverwriteDoc(count: 256, reverse: reverse, reopen: reopen, overwriteWithNested: true)
+                let popNestedData = try PopJSONEncoder().encode(nestedDoc)
+                #expect(popNestedData.filter { $0 == 0x3A }.count == 256)
+                #expect(try JSONDecoder().decode([String: Int].self, from: popNestedData) == fndParsed)
+            }
+        }
+    }
+
+    private static func captureEncodeInvalidPath(_ operation: () throws -> Data) -> String {
+        do {
+            _ = try operation()
+            return "accepted"
+        } catch EncodingError.invalidValue(_, let ctx) {
+            return "invalid:" + ctx.codingPath.map(\.stringValue).joined(separator: "/")
+        } catch {
+            return "other:\(error)"
+        }
+    }
 }

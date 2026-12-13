@@ -82,9 +82,15 @@ private struct PopJSONEncodingState {
 
     struct EncodePathStep {
         // >= 0: byte offset of encoded `"..."` key in `raw.buffer`
-        // -1: array index stored in `arrayIndex`
+        // -1: array index stored in `intValue`
         var keyByteOffset: Int
-        var arrayIndex: Int
+        var intValue: Int
+        var hasIntValue: Bool
+    }
+
+    struct DeadRange {
+        var start: Int // relative to scope `startOffset`
+        var end: Int   // relative to scope `startOffset` (includes trailing ',')
     }
 
     struct KeyBucket {
@@ -97,6 +103,9 @@ private struct PopJSONEncodingState {
         var buckets: UnsafeMutablePointer<KeyBucket>?
         var capacity: Int
         var count: Int
+        var deadRanges: UnsafeMutablePointer<DeadRange>?
+        var deadCount: Int
+        var deadCap: Int
         var ownerDepth: Int // -1 when free in pool
     }
 
@@ -171,6 +180,9 @@ private struct PopJSONEncodingState {
                 if let b = pool[i].buckets {
                     free(b)
                 }
+                if let d = pool[i].deadRanges {
+                    free(d)
+                }
             }
             free(pool)
             keyTablePool = nil
@@ -211,11 +223,12 @@ private struct PopJSONEncodingState {
     }
 
     @inline(__always)
-    mutating func setPathStep(at depth: Int, keyByteOffset: Int, arrayIndex: Int) {
+    mutating func setPathStep(at depth: Int, keyByteOffset: Int, intValue: Int, hasIntValue: Bool) {
+        let step = EncodePathStep(keyByteOffset: keyByteOffset, intValue: intValue, hasIntValue: hasIntValue)
         if depth < 64 {
-            inlinePath[depth] = EncodePathStep(keyByteOffset: keyByteOffset, arrayIndex: arrayIndex)
+            inlinePath[depth] = step
         } else {
-            setOverflowPathStep(at: depth, step: EncodePathStep(keyByteOffset: keyByteOffset, arrayIndex: arrayIndex))
+            setOverflowPathStep(at: depth, step: step)
         }
     }
 
@@ -311,13 +324,13 @@ private struct PopJSONEncodingState {
             } else if let ovp = overflowPath, (i &- 64) < overflowPathCap {
                 step = ovp[i &- 64]
             } else {
-                step = EncodePathStep(keyByteOffset: -1, arrayIndex: 0)
+                step = EncodePathStep(keyByteOffset: -1, intValue: 0, hasIntValue: true)
             }
             if step.keyByteOffset >= 0 {
                 let key = Self.decodeEncodedJSONKey(in: raw.buffer, at: step.keyByteOffset, limit: raw.count)
-                path.append(PopCodingKey(stringValue: key))
+                path.append(PopCodingKey(stringValue: key, intValue: step.hasIntValue ? step.intValue : nil))
             } else {
-                path.append(PopCodingKey(intValue: step.arrayIndex))
+                path.append(PopCodingKey(intValue: step.intValue))
             }
             i &+= 1
         }
@@ -539,26 +552,98 @@ private struct PopJSONEncodingState {
             scopeDepth &-= 1
             let isObj: Bool
             let tableSlot: Int32
+            let poppedStartOffset: Int
             if scopeDepth < 64 {
                 let bit = UInt64(1) &<< scopeDepth
                 isObj = (scopeIsObject & bit) != 0
                 tableSlot = scopeMeta[scopeDepth].keyTableSlot
+                poppedStartOffset = scopeMeta[scopeDepth].startOffset
             } else {
                 overflowCount &-= 1
                 let popped = overflowScopes![overflowCount]
                 isObj = popped.isObject
                 tableSlot = popped.keyTableSlot
+                poppedStartOffset = popped.startOffset
             }
             if tableSlot >= 0 {
-                releaseKeyTableSlot(tableSlot)
+                releaseKeyTableSlot(tableSlot, objStart: poppedStartOffset)
             }
             raw.writeByte(isObj ? 0x7D : 0x5D)
         }
     }
 
     @inline(never)
-    private mutating func releaseKeyTableSlot(_ slot: Int32) {
-        keyTablePool![Int(slot)].ownerDepth = -1
+    private mutating func releaseKeyTableSlot(_ slot: Int32, objStart: Int) {
+        let idx = Int(slot)
+        if keyTablePool![idx].deadCount > 0 {
+            compactDeadRanges(slotIdx: idx, objStart: objStart)
+        }
+        keyTablePool![idx].ownerDepth = -1
+    }
+
+    @inline(never)
+    private mutating func appendDeadRange(slotIdx: Int, range: DeadRange) {
+        let count = keyTablePool![slotIdx].deadCount
+        if count == keyTablePool![slotIdx].deadCap {
+            let newCap = max(16, keyTablePool![slotIdx].deadCap &* 2)
+            let bytes = newCap &* MemoryLayout<DeadRange>.stride
+            let existing = keyTablePool![slotIdx].deadRanges
+            let ptr = existing == nil ? malloc(bytes) : realloc(existing, bytes)
+            guard let ptr else { fatalError("PopJSONEncodingState dead range allocation failed") }
+            keyTablePool![slotIdx].deadRanges = ptr.assumingMemoryBound(to: DeadRange.self)
+            keyTablePool![slotIdx].deadCap = newCap
+        }
+        keyTablePool![slotIdx].deadRanges![count] = range
+        keyTablePool![slotIdx].deadCount = count &+ 1
+    }
+
+    /// Single linear compaction pass executed once when a wide object with
+    /// overwritten keys closes, keeping batch overwrites O(n) total.
+    @inline(never)
+    private mutating func compactDeadRanges(slotIdx: Int, objStart: Int) {
+        let deadCount = keyTablePool![slotIdx].deadCount
+        guard deadCount > 0, let ranges = keyTablePool![slotIdx].deadRanges else { return }
+
+        var sorted = true
+        var i = 1
+        while i < deadCount {
+            if ranges[i].start < ranges[i &- 1].start {
+                sorted = false
+                break
+            }
+            i &+= 1
+        }
+        if !sorted {
+            var buf = UnsafeMutableBufferPointer(start: ranges, count: deadCount)
+            buf.sort { $0.start < $1.start }
+        }
+
+        let contentStart = objStart &+ 1
+        var writePos = contentStart
+        var readPos = contentStart
+        var idx = 0
+        while idx < deadCount {
+            let rStart = objStart &+ ranges[idx].start
+            let rEnd = objStart &+ ranges[idx].end
+            let keepLen = rStart &- readPos
+            if keepLen > 0 {
+                if writePos != readPos {
+                    memmove(raw.buffer.advanced(by: writePos), raw.buffer.advanced(by: readPos), keepLen)
+                }
+                writePos &+= keepLen
+            }
+            readPos = rEnd
+            idx &+= 1
+        }
+        let tailLen = raw.count &- readPos
+        if tailLen > 0 {
+            if writePos != readPos {
+                memmove(raw.buffer.advanced(by: writePos), raw.buffer.advanced(by: readPos), tailLen)
+            }
+            writePos &+= tailLen
+        }
+        raw.count = writePos
+        keyTablePool![slotIdx].deadCount = 0
     }
 
     @inline(__always)
@@ -742,6 +827,7 @@ private struct PopJSONEncodingState {
                 }
                 memset(pool[i].buckets!, 0, pool[i].capacity &* MemoryLayout<KeyBucket>.stride)
                 pool[i].count = 0
+                pool[i].deadCount = 0
                 pool[i].ownerDepth = depth
                 return Int32(i)
             }
@@ -764,6 +850,9 @@ private struct PopJSONEncodingState {
             buckets: bRaw.assumingMemoryBound(to: KeyBucket.self),
             capacity: cap,
             count: 0,
+            deadRanges: nil,
+            deadCount: 0,
+            deadCap: 0,
             ownerDepth: depth
         )
         keyTablePoolCount &+= 1
@@ -938,23 +1027,13 @@ private struct PopJSONEncodingState {
                     let oldValStart = oldKeyStart &+ prefix.keyLen &+ 1
                     let oldValEnd = Self.skipEncodedJSONValue(in: raw.buffer, from: oldValStart, limit: prefix.memberStart)
                     let removeEnd = oldValEnd &+ 1
-                    let removed = removeEnd &- oldKeyStart
-                    let tailLen = raw.count &- removeEnd
-                    if tailLen > 0 {
-                        memmove(raw.buffer.advanced(by: oldKeyStart), raw.buffer.advanced(by: removeEnd), tailLen)
-                    }
-                    raw.count &-= removed
-                    let finalKeyStart = prefix.keyStart &- removed
-                    let oldRel = existing.keyOffset
-                    var i = 0
-                    while i < cap {
-                        if buckets[i].keyOffset > oldRel {
-                            buckets[i].keyOffset &-= removed
-                        }
-                        i &+= 1
-                    }
-                    buckets[b].keyOffset = finalKeyStart &- objStart
-                    return finalKeyStart
+                    // Record dead byte span in O(1); compacted once in a single linear pass on scope close.
+                    appendDeadRange(
+                        slotIdx: slotIdx,
+                        range: DeadRange(start: existing.keyOffset, end: removeEnd &- objStart)
+                    )
+                    buckets[b].keyOffset = prefix.keyStart &- objStart
+                    return prefix.keyStart
                 }
             }
             b = (b &+ 1) & mask
@@ -1003,6 +1082,7 @@ private struct PopJSONEncodingState {
         }
         if let pool = keyTablePool {
             for i in 0..<keyTablePoolCount where pool[i].ownerDepth >= cp.scopeDepth {
+                pool[i].deadCount = 0
                 pool[i].ownerDepth = -1
             }
         }
@@ -1174,23 +1254,58 @@ private struct PopJSONEncodingState {
             state.pointee.raw.writeUInt64(value as! UInt64)
             return
         }
-        if #available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *) {
-            if T.self == Int128.self {
-                state.pointee.raw.writeInt128(value as! Int128)
-                return
-            }
-            if T.self == UInt128.self {
-                state.pointee.raw.writeUInt128(value as! UInt128)
-                return
-            }
-        }
         if T.self == Float.self {
             try state.pointee.writeFloatChecked(value as! Float)
             return
         }
+        try encodeComplexValue(value, state: state)
+    }
+
+    @inline(__always)
+    private static func encodeComplexValue<T: Encodable>(
+        _ value: T,
+        state: UnsafeMutablePointer<PopJSONEncodingState>
+    ) throws {
+        if T.self == [Double].self || T.self == [[Double]].self || T.self == [Int].self || T.self == [String].self {
+            try encodeFastArray(value, state: state)
+            return
+        }
+        if T.self == JSONValue.self || T.self == [String: JSONValue].self
+            || T.self == Data.self || T.self == URL.self || T.self == Date.self || T.self == Decimal.self {
+            if try encodeSpecialScalarOrTree(value, state: state) {
+                return
+            }
+        }
+        if #available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *) {
+            if T.self == Int128.self || T.self == UInt128.self {
+                encode128BitInt(value, state: state)
+                return
+            }
+        }
+        try encodeGeneric(value, state: state)
+    }
+
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
+    @inline(__always)
+    private static func encode128BitInt<T: Encodable>(
+        _ value: T,
+        state: UnsafeMutablePointer<PopJSONEncodingState>
+    ) {
+        if T.self == Int128.self {
+            state.pointee.raw.writeInt128(value as! Int128)
+        } else {
+            state.pointee.raw.writeUInt128(value as! UInt128)
+        }
+    }
+
+    @inline(__always)
+    private static func encodeSpecialScalarOrTree<T: Encodable>(
+        _ value: T,
+        state: UnsafeMutablePointer<PopJSONEncodingState>
+    ) throws -> Bool {
         if T.self == JSONValue.self {
             try state.pointee.writeJSONValue(value as! JSONValue)
-            return
+            return true
         }
         if T.self == [String: JSONValue].self {
             let dict = value as! [String: JSONValue]
@@ -1202,21 +1317,21 @@ private struct PopJSONEncodingState {
                 try state.pointee.writeJSONValue(v)
             }
             state.pointee.raw.writeByte(0x7D)
-            return
+            return true
         }
         if T.self == Data.self {
             let data = value as! Data
             switch state.pointee.dataStrategy {
             case .base64:
                 state.pointee.raw.writeString(data.base64EncodedString())
-                return
+                return true
             case .deferredToData:
-                break
+                return false
             }
         }
         if T.self == URL.self {
             state.pointee.raw.writeString((value as! URL).absoluteString)
-            return
+            return true
         }
         if T.self == Date.self {
             let date = value as! Date
@@ -1230,12 +1345,20 @@ private struct PopJSONEncodingState {
             case .iso8601:
                 state.pointee.raw.writeString(date.ISO8601Format())
             }
-            return
+            return true
         }
         if T.self == Decimal.self {
             try state.pointee.writeDecimalChecked(value as! Decimal)
-            return
+            return true
         }
+        return false
+    }
+
+    @inline(__always)
+    private static func encodeFastArray<T: Encodable>(
+        _ value: T,
+        state: UnsafeMutablePointer<PopJSONEncodingState>
+    ) throws {
         if T.self == [Double].self {
             let arr = value as! [Double]
             state.pointee.raw.writeByte(0x5B)
@@ -1251,18 +1374,25 @@ private struct PopJSONEncodingState {
         if T.self == [[Double]].self {
             let mat = value as! [[Double]]
             state.pointee.raw.writeByte(0x5B)
-            var firstOuter = true
+            var rowIndex = 0
             for inner in mat {
-                if !firstOuter { state.pointee.raw.writeByte(0x2C) }
-                firstOuter = false
+                if rowIndex > 0 { state.pointee.raw.writeByte(0x2C) }
                 state.pointee.raw.writeByte(0x5B)
                 var firstInner = true
                 for v in inner {
                     if !firstInner { state.pointee.raw.writeByte(0x2C) }
                     firstInner = false
-                    try state.pointee.writeDoubleChecked(v)
+                    guard v.isFinite else {
+                        try state.pointee.throwNonFiniteDouble(
+                            v,
+                            pathDepth: state.pointee.scopeDepth,
+                            extraKey: PopCodingKey(intValue: rowIndex)
+                        )
+                    }
+                    state.pointee.raw.writeFiniteDouble(v)
                 }
                 state.pointee.raw.writeByte(0x5D)
+                rowIndex &+= 1
             }
             state.pointee.raw.writeByte(0x5D)
             return
@@ -1291,7 +1421,6 @@ private struct PopJSONEncodingState {
             state.pointee.raw.writeByte(0x5D)
             return
         }
-        try encodeGeneric(value, state: state)
     }
 
     @inline(__always)
@@ -1465,7 +1594,8 @@ private struct PopKeyedEncodingContainer<Key: CodingKey>: KeyedEncodingContainer
         try state.pointee.prepareActiveScope(depth: depth, generation: generation)
         let cp = state.pointee.checkpoint(depth: depth)
         let prefix = state.pointee.writeKeyedPrefixUnchecked(depth: depth, key: key.stringValue)
-        state.pointee.setPathStep(at: depth, keyByteOffset: prefix.keyStart, arrayIndex: 0)
+        let keyInt = key.intValue
+        state.pointee.setPathStep(at: depth, keyByteOffset: prefix.keyStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
         do {
             try PopJSONEncodingState.encodeValue(value, state: state)
         } catch {
@@ -1503,7 +1633,8 @@ private struct PopKeyedEncodingContainer<Key: CodingKey>: KeyedEncodingContainer
             return KeyedEncodingContainer(PopKeyedEncodingContainer<NestedKey>(state: state, depth: -1, generation: 0))
         }
         let finalKeyStart = state.pointee.finishKeyedMember(depth: depth, prefix: prefix)
-        state.pointee.setPathStep(at: depth, keyByteOffset: finalKeyStart, arrayIndex: 0)
+        let keyInt = key.intValue
+        state.pointee.setPathStep(at: depth, keyByteOffset: finalKeyStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
         let (nestedDepth, nestedGen) = state.pointee.openObject()
         return KeyedEncodingContainer(PopKeyedEncodingContainer<NestedKey>(state: state, depth: nestedDepth, generation: nestedGen))
     }
@@ -1513,7 +1644,8 @@ private struct PopKeyedEncodingContainer<Key: CodingKey>: KeyedEncodingContainer
             return PopUnkeyedEncodingContainer(state: state, depth: -1, generation: 0)
         }
         let finalKeyStart = state.pointee.finishKeyedMember(depth: depth, prefix: prefix)
-        state.pointee.setPathStep(at: depth, keyByteOffset: finalKeyStart, arrayIndex: 0)
+        let keyInt = key.intValue
+        state.pointee.setPathStep(at: depth, keyByteOffset: finalKeyStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
         let (nestedDepth, nestedGen) = state.pointee.openArray()
         return PopUnkeyedEncodingContainer(state: state, depth: nestedDepth, generation: nestedGen)
     }
@@ -1523,7 +1655,7 @@ private struct PopKeyedEncodingContainer<Key: CodingKey>: KeyedEncodingContainer
             return PopSinglePassEncoder(state: state, slotDepth: -1, slotByteOffset: -1)
         }
         let finalKeyStart = state.pointee.finishKeyedMember(depth: depth, prefix: prefix)
-        state.pointee.setPathStep(at: depth, keyByteOffset: finalKeyStart, arrayIndex: 0)
+        state.pointee.setPathStep(at: depth, keyByteOffset: finalKeyStart, intValue: 0, hasIntValue: false)
         state.pointee.awaitingValue = true
         return PopSinglePassEncoder(state: state, slotDepth: state.pointee.scopeDepth, slotByteOffset: state.pointee.raw.count)
     }
@@ -1533,7 +1665,8 @@ private struct PopKeyedEncodingContainer<Key: CodingKey>: KeyedEncodingContainer
             return PopSinglePassEncoder(state: state, slotDepth: -1, slotByteOffset: -1)
         }
         let finalKeyStart = state.pointee.finishKeyedMember(depth: depth, prefix: prefix)
-        state.pointee.setPathStep(at: depth, keyByteOffset: finalKeyStart, arrayIndex: 0)
+        let keyInt = key.intValue
+        state.pointee.setPathStep(at: depth, keyByteOffset: finalKeyStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
         state.pointee.awaitingValue = true
         return PopSinglePassEncoder(state: state, slotDepth: state.pointee.scopeDepth, slotByteOffset: state.pointee.raw.count)
     }
@@ -1553,7 +1686,7 @@ private struct PopUnkeyedEncodingContainer: UnkeyedEncodingContainer {
     mutating func encode(_ value: String) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeString(value); state.pointee.incrementElementCount(at: depth) }
     mutating func encode(_ value: Double) throws {
         guard value.isFinite else {
-            try state.pointee.throwNonFiniteDouble(value, pathDepth: depth, extraKey: PopCodingKey(intValue: count))
+            try state.pointee.throwNonFiniteDouble(value, pathDepth: depth)
         }
         try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation)
         state.pointee.raw.writeFiniteDouble(value)
@@ -1561,7 +1694,7 @@ private struct PopUnkeyedEncodingContainer: UnkeyedEncodingContainer {
     }
     mutating func encode(_ value: Float) throws {
         guard value.isFinite else {
-            try state.pointee.throwNonFiniteFloat(value, pathDepth: depth, extraKey: PopCodingKey(intValue: count))
+            try state.pointee.throwNonFiniteFloat(value, pathDepth: depth)
         }
         try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation)
         state.pointee.raw.writeFiniteFloat(value)
@@ -1581,12 +1714,37 @@ private struct PopUnkeyedEncodingContainer: UnkeyedEncodingContainer {
     mutating func encode(_ value: Int128) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeInt128(value); state.pointee.incrementElementCount(at: depth) }
     @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
     mutating func encode(_ value: UInt128) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeUInt128(value); state.pointee.incrementElementCount(at: depth) }
+    @inline(__always)
+    private mutating func encodeFloatingPointElement<T: Encodable>(_ value: T) throws {
+        if T.self == Double.self {
+            let v = value as! Double
+            guard v.isFinite else {
+                try state.pointee.throwNonFiniteDouble(v, pathDepth: depth)
+            }
+            state.pointee.writeUnkeyedPrefixUnchecked(depth: depth)
+            state.pointee.raw.writeFiniteDouble(v)
+            state.pointee.incrementElementCount(at: depth)
+            return
+        }
+        let v = value as! Float
+        guard v.isFinite else {
+            try state.pointee.throwNonFiniteFloat(v, pathDepth: depth)
+        }
+        state.pointee.writeUnkeyedPrefixUnchecked(depth: depth)
+        state.pointee.raw.writeFiniteFloat(v)
+        state.pointee.incrementElementCount(at: depth)
+    }
+
     mutating func encode<T: Encodable>(_ value: T) throws {
         try state.pointee.prepareActiveScope(depth: depth, generation: generation)
+        if T.self == Double.self || T.self == Float.self {
+            try encodeFloatingPointElement(value)
+            return
+        }
         let cp = state.pointee.checkpoint(depth: depth)
         let elemIndex = state.pointee.elementCountUnchecked(at: depth)
         state.pointee.writeUnkeyedPrefixUnchecked(depth: depth)
-        state.pointee.setPathStep(at: depth, keyByteOffset: -1, arrayIndex: elemIndex)
+        state.pointee.setPathStep(at: depth, keyByteOffset: -1, intValue: elemIndex, hasIntValue: true)
         do {
             try PopJSONEncodingState.encodeValue(value, state: state)
         } catch {
@@ -1603,7 +1761,7 @@ private struct PopUnkeyedEncodingContainer: UnkeyedEncodingContainer {
             return KeyedEncodingContainer(PopKeyedEncodingContainer<NestedKey>(state: state, depth: -1, generation: 0))
         }
         let elemIndex = state.pointee.elementCountUnchecked(at: depth)
-        state.pointee.setPathStep(at: depth, keyByteOffset: -1, arrayIndex: elemIndex)
+        state.pointee.setPathStep(at: depth, keyByteOffset: -1, intValue: elemIndex, hasIntValue: true)
         state.pointee.incrementElementCount(at: depth)
         let (nestedDepth, nestedGen) = state.pointee.openObject()
         return KeyedEncodingContainer(PopKeyedEncodingContainer<NestedKey>(state: state, depth: nestedDepth, generation: nestedGen))
@@ -1614,7 +1772,7 @@ private struct PopUnkeyedEncodingContainer: UnkeyedEncodingContainer {
             return PopUnkeyedEncodingContainer(state: state, depth: -1, generation: 0)
         }
         let elemIndex = state.pointee.elementCountUnchecked(at: depth)
-        state.pointee.setPathStep(at: depth, keyByteOffset: -1, arrayIndex: elemIndex)
+        state.pointee.setPathStep(at: depth, keyByteOffset: -1, intValue: elemIndex, hasIntValue: true)
         state.pointee.incrementElementCount(at: depth)
         let (nestedDepth, nestedGen) = state.pointee.openArray()
         return PopUnkeyedEncodingContainer(state: state, depth: nestedDepth, generation: nestedGen)
@@ -1625,7 +1783,7 @@ private struct PopUnkeyedEncodingContainer: UnkeyedEncodingContainer {
             return PopSinglePassEncoder(state: state, slotDepth: -1, slotByteOffset: -1)
         }
         let elemIndex = state.pointee.elementCountUnchecked(at: depth)
-        state.pointee.setPathStep(at: depth, keyByteOffset: -1, arrayIndex: elemIndex)
+        state.pointee.setPathStep(at: depth, keyByteOffset: -1, intValue: elemIndex, hasIntValue: true)
         state.pointee.incrementElementCount(at: depth)
         state.pointee.awaitingValue = true
         return PopSinglePassEncoder(state: state, slotDepth: state.pointee.scopeDepth, slotByteOffset: state.pointee.raw.count)

@@ -332,7 +332,15 @@ private struct JSONValueDecoding: Decoder {
         }
         if type == Decimal.self {
             guard case .number(let number) = value else { throw mismatch(type, value, codingPath) }
-            return Decimal(number) as! T
+            guard number.isFinite,
+                  let dec = Decimal(string: String(number), locale: Locale(identifier: "en_US_POSIX")),
+                  !dec.isNaN else {
+                throw DecodingError.dataCorrupted(DecodingError.Context(
+                    codingPath: codingPath,
+                    debugDescription: "Parsed JSON number <\(number)> does not fit in Decimal."
+                ))
+            }
+            return dec as! T
         }
         if type == JSONValue.self {
             return value as! T

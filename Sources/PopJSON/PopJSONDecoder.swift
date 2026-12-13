@@ -52,7 +52,7 @@ public struct PopJSONDecoder: Sendable {
             let bytes = rawBase.assumingMemoryBound(to: UInt8.self)
             return try withUnsafeTemporaryAllocation(of: KeyedLookupSlot.self, capacity: JSONTape.inlineSlotCount) { slotsBuf in
                 let slotsPtr = slotsBuf.baseAddress!
-                return try withUnsafeTemporaryAllocation(of: RawPathStep.self, capacity: JSONTape.inlineSlotCount) { pathBuf in
+                return try withUnsafeTemporaryAllocation(of: PathNode.self, capacity: JSONTape.inlinePathNodeCount) { pathBuf in
                     let pathPtr = pathBuf.baseAddress!
                     if raw.count <= 256 {
                         let cap = max(16, raw.count)
@@ -64,7 +64,7 @@ public struct PopJSONDecoder: Sendable {
                                 initialCapacity: cap,
                                 ownsInitialEntries: false,
                                 inlineSlots: slotsPtr,
-                                inlinePath: pathPtr,
+                                inlinePathNodes: pathPtr,
                                 type: type
                             )
                         }
@@ -81,7 +81,7 @@ public struct PopJSONDecoder: Sendable {
                             initialCapacity: cap,
                             ownsInitialEntries: true,
                             inlineSlots: slotsPtr,
-                            inlinePath: pathPtr,
+                            inlinePathNodes: pathPtr,
                             type: type
                         )
                     }
@@ -98,7 +98,7 @@ public struct PopJSONDecoder: Sendable {
         initialCapacity: Int,
         ownsInitialEntries: Bool,
         inlineSlots: UnsafeMutablePointer<KeyedLookupSlot>,
-        inlinePath: UnsafeMutablePointer<RawPathStep>,
+        inlinePathNodes: UnsafeMutablePointer<PathNode>,
         type: T.Type
     ) throws -> T {
         var tape = try JSONTape.build(
@@ -108,7 +108,7 @@ public struct PopJSONDecoder: Sendable {
             initialCapacity: initialCapacity,
             ownsInitialEntries: ownsInitialEntries,
             inlineSlots: inlineSlots,
-            inlinePath: inlinePath,
+            inlinePathNodes: inlinePathNodes,
             maxDepth: maxDepth
         )
         defer { tape.deallocate() }
@@ -117,6 +117,7 @@ public struct PopJSONDecoder: Sendable {
                 tape: tapePtr,
                 index: 0,
                 depth: 0,
+                pathNode: -1,
                 dateStrategy: dateDecodingStrategy,
                 dataStrategy: dataDecodingStrategy
             )
@@ -206,6 +207,11 @@ internal struct PopCodingKey: CodingKey {
         self.intValue = nil
     }
 
+    init(stringValue: String, intValue: Int?) {
+        self.stringValue = stringValue
+        self.intValue = intValue
+    }
+
     init(intValue: Int) {
         self.stringValue = "Index \(intValue)"
         self.intValue = intValue
@@ -216,25 +222,37 @@ internal struct PopCodingKey: CodingKey {
 
 /// Zero-ARC stack-hosted coding-path step recorded lazily on `JSONTape`.
 /// - `keyTapeIndex >= 0`: tape entry index of the JSON string key.
-/// - `keyTapeIndex == -1`: array index stored in `arrayIndex`.
+/// - `keyTapeIndex == -1`: array index stored in `intValue`.
 /// - `keyTapeIndex == -2`: literal `"super"` key.
 /// - `keyTapeIndex == -3`: sentinel meaning no additional leaf step.
 private struct RawPathStep {
     var keyTapeIndex: Int32
-    var arrayIndex: Int32
+    var hasIntValue: UInt8
+    var intValue: Int
 
-    static let none = RawPathStep(keyTapeIndex: -3, arrayIndex: 0)
-    static let superKey = RawPathStep(keyTapeIndex: -2, arrayIndex: 0)
+    static let none = RawPathStep(keyTapeIndex: -3, hasIntValue: 0, intValue: 0)
+    static let superKey = RawPathStep(keyTapeIndex: -2, hasIntValue: 0, intValue: 0)
 
     @inline(__always)
-    static func keyIndex(_ idx: Int32) -> RawPathStep {
-        RawPathStep(keyTapeIndex: idx, arrayIndex: 0)
+    static func keyIndex(_ idx: Int32, intValue: Int? = nil) -> RawPathStep {
+        if let iv = intValue {
+            return RawPathStep(keyTapeIndex: idx, hasIntValue: 1, intValue: iv)
+        }
+        return RawPathStep(keyTapeIndex: idx, hasIntValue: 0, intValue: 0)
     }
 
     @inline(__always)
-    static func arrayIndex(_ idx: Int32) -> RawPathStep {
-        RawPathStep(keyTapeIndex: -1, arrayIndex: idx)
+    static func arrayIndex(_ idx: Int) -> RawPathStep {
+        RawPathStep(keyTapeIndex: -1, hasIntValue: 1, intValue: idx)
     }
+}
+
+/// Immutable parent-linked path node stored in a zero-ARC arena on `JSONTape`.
+/// Sibling containers each keep their own node index, preventing path cross-talk.
+private struct PathNode {
+    var parent: Int32 // -1 for root
+    var depth: Int32  // 1-based depth (fills alignment padding; zero extra struct size)
+    var step: RawPathStep
 }
 
 private struct KeyedLookupSlot {
@@ -250,6 +268,7 @@ private struct KeyedLookupSlot {
 
 private struct JSONTape {
     static let inlineSlotCount = 32
+    static let inlinePathNodeCount = 64
     static let smallObjectKeyThreshold = 16
     static let lazyHashStepBudget = 20
 
@@ -259,12 +278,13 @@ private struct JSONTape {
     let entryCount: Int
     let ownsEntries: Bool
     let inlineSlots: UnsafeMutablePointer<KeyedLookupSlot>
-    let inlinePath: UnsafeMutablePointer<RawPathStep>
+    let inlinePathNodes: UnsafeMutablePointer<PathNode>
     let maxDepth: Int
     var inlineSlotsInitialized: UInt32 = 0
     var overflowSlots: UnsafeMutablePointer<KeyedLookupSlot>? = nil
     var overflowSlotsCapacity: Int = 0
-    var overflowPath: UnsafeMutablePointer<RawPathStep>? = nil
+    var pathNodeCount: Int = 0
+    var overflowPathNodes: UnsafeMutablePointer<PathNode>? = nil
     var overflowPathCapacity: Int = 0
     private var dynamicScratch: UnsafeMutablePointer<UInt8>? = nil
     private var dynamicScratchCap: Int = 0
@@ -276,7 +296,7 @@ private struct JSONTape {
         entryCount: Int,
         ownsEntries: Bool,
         inlineSlots: UnsafeMutablePointer<KeyedLookupSlot>,
-        inlinePath: UnsafeMutablePointer<RawPathStep>,
+        inlinePathNodes: UnsafeMutablePointer<PathNode>,
         maxDepth: Int
     ) {
         self.base = base
@@ -285,7 +305,7 @@ private struct JSONTape {
         self.entryCount = entryCount
         self.ownsEntries = ownsEntries
         self.inlineSlots = inlineSlots
-        self.inlinePath = inlinePath
+        self.inlinePathNodes = inlinePathNodes
         self.maxDepth = maxDepth
     }
 
@@ -313,9 +333,9 @@ private struct JSONTape {
             overflowSlots = nil
             overflowSlotsCapacity = 0
         }
-        if let ovp = overflowPath {
-            ovp.deallocate()
-            overflowPath = nil
+        if let ovp = overflowPathNodes {
+            free(ovp)
+            overflowPathNodes = nil
             overflowPathCapacity = 0
         }
         if let dyn = dynamicScratch {
@@ -325,28 +345,41 @@ private struct JSONTape {
     }
 
     @inline(__always)
-    mutating func setPathStep(at depth: Int, step: RawPathStep) {
-        if depth < Self.inlineSlotCount {
-            inlinePath[depth] = step
-        } else {
-            setOverflowPathStep(at: depth, step: step)
+    mutating func pushPathNode(parent: Int32, step: RawPathStep) -> Int32 {
+        let depth: Int32 = parent >= 0 ? (pathNode(at: parent).depth &+ 1) : 1
+        let id = pathNodeCount
+        if id < Self.inlinePathNodeCount {
+            inlinePathNodes[id] = PathNode(parent: parent, depth: depth, step: step)
+            pathNodeCount = id &+ 1
+            return Int32(id)
         }
+        return pushOverflowPathNode(parent: parent, depth: depth, step: step)
     }
 
     @inline(never)
-    private mutating func setOverflowPathStep(at depth: Int, step: RawPathStep) {
-        let needed = depth &+ 1
-        if needed > overflowPathCapacity {
-            let newCap = max(64, max(maxDepth &+ 4, needed &* 2))
-            let ptr = UnsafeMutablePointer<RawPathStep>.allocate(capacity: newCap)
-            if let old = overflowPath {
-                ptr.initialize(from: old, count: overflowPathCapacity)
-                old.deallocate()
-            }
-            overflowPath = ptr
+    private mutating func pushOverflowPathNode(parent: Int32, depth: Int32, step: RawPathStep) -> Int32 {
+        let id = pathNodeCount
+        let ovIdx = id &- Self.inlinePathNodeCount
+        if ovIdx >= overflowPathCapacity {
+            let newCap = max(64, max(overflowPathCapacity &* 2, ovIdx &+ 1))
+            let byteSize = newCap &* MemoryLayout<PathNode>.stride
+            let raw = overflowPathNodes == nil ? malloc(byteSize) : realloc(overflowPathNodes, byteSize)
+            guard let raw else { fatalError("JSONTape path node allocation failed") }
+            overflowPathNodes = raw.assumingMemoryBound(to: PathNode.self)
             overflowPathCapacity = newCap
         }
-        overflowPath![depth] = step
+        overflowPathNodes![ovIdx] = PathNode(parent: parent, depth: depth, step: step)
+        pathNodeCount = id &+ 1
+        return Int32(id)
+    }
+
+    @inline(__always)
+    private func pathNode(at id: Int32) -> PathNode {
+        let i = Int(id)
+        if i < Self.inlinePathNodeCount {
+            return inlinePathNodes[i]
+        }
+        return overflowPathNodes![i &- Self.inlinePathNodeCount]
     }
 
     @inline(never)
@@ -367,39 +400,45 @@ private struct JSONTape {
         }) ?? ""
     }
 
-    @inline(never)
+    @inline(__always)
     private func codingKey(for step: RawPathStep) -> any CodingKey {
         if step.keyTapeIndex >= 0 {
-            return PopCodingKey(stringValue: decodeStringNonMutating(at: Int(step.keyTapeIndex)))
+            let name = decodeStringNonMutating(at: Int(step.keyTapeIndex))
+            return PopCodingKey(stringValue: name, intValue: step.hasIntValue != 0 ? step.intValue : nil)
         }
         if step.keyTapeIndex == -1 {
-            return PopCodingKey(intValue: Int(step.arrayIndex))
+            return PopCodingKey(intValue: step.intValue)
         }
         return PopCodingKey.super
     }
 
     @inline(never)
     func materializeCodingPath(
-        depth: Int,
+        pathNode nodeId: Int32,
         leafStep: RawPathStep = .none,
         appending extraKey: (any CodingKey)? = nil
     ) -> [any CodingKey] {
-        var path: [any CodingKey] = []
         let hasLeaf = leafStep.keyTapeIndex != -3
-        let total = depth &+ (hasLeaf ? 1 : 0) &+ (extraKey == nil ? 0 : 1)
-        if total > 0 { path.reserveCapacity(total) }
-        var i = 0
-        while i < depth {
-            let step: RawPathStep
-            if i < Self.inlineSlotCount {
-                step = inlinePath[i]
-            } else if let ovp = overflowPath, i < overflowPathCapacity {
-                step = ovp[i]
-            } else {
-                step = .superKey
+        if nodeId < 0 && !hasLeaf && extraKey == nil { return [] }
+        let chainDepth = nodeId >= 0 ? Int(pathNode(at: nodeId).depth) : 0
+        let total = chainDepth &+ (hasLeaf ? 1 : 0) &+ (extraKey != nil ? 1 : 0)
+        var path: [any CodingKey] = []
+        path.reserveCapacity(total)
+        if chainDepth > 0 {
+            withUnsafeTemporaryAllocation(of: Int32.self, capacity: chainDepth) { ids in
+                var cur = nodeId
+                var idx = chainDepth &- 1
+                while idx >= 0 {
+                    ids[idx] = cur
+                    cur = pathNode(at: cur).parent
+                    idx &-= 1
+                }
+                var i = 0
+                while i < chainDepth {
+                    path.append(codingKey(for: pathNode(at: ids[i]).step))
+                    i &+= 1
+                }
             }
-            path.append(codingKey(for: step))
-            i &+= 1
         }
         if hasLeaf {
             path.append(codingKey(for: leafStep))
@@ -414,11 +453,11 @@ private struct JSONTape {
     func scalarError(
         _ expectedType: Any.Type,
         at index: Int,
-        pathDepth: Int,
+        pathNode: Int32,
         leafStep: RawPathStep
     ) -> DecodingError {
         let tag = entries[index].tag
-        let path = materializeCodingPath(depth: pathDepth, leafStep: leafStep)
+        let path = materializeCodingPath(pathNode: pathNode, leafStep: leafStep)
         if tag == .null {
             return DecodingError.valueNotFound(
                 expectedType,
@@ -435,10 +474,10 @@ private struct JSONTape {
     func numberDataCorrupted(
         _ expectedType: Any.Type,
         at index: Int,
-        pathDepth: Int,
+        pathNode: Int32,
         leafStep: RawPathStep
     ) -> DecodingError {
-        let path = materializeCodingPath(depth: pathDepth, leafStep: leafStep)
+        let path = materializeCodingPath(pathNode: pathNode, leafStep: leafStep)
         return DecodingError.dataCorrupted(
             .init(codingPath: path, debugDescription: "Parsed JSON number does not fit in requested numeric type.")
         )
@@ -571,24 +610,24 @@ private struct JSONTape {
     @inline(__always)
     func decodeBool(
         at index: Int,
-        pathDepth: Int = 0,
+        pathNode: Int32 = -1,
         leafStep: RawPathStep = .none
     ) throws -> Bool {
         let tag = entries[index].tag
         if tag == .boolTrue { return true }
         if tag == .boolFalse { return false }
-        throw scalarError(Bool.self, at: index, pathDepth: pathDepth, leafStep: leafStep)
+        throw scalarError(Bool.self, at: index, pathNode: pathNode, leafStep: leafStep)
     }
 
     @inline(__always)
     mutating func decodeString(
         at index: Int,
-        pathDepth: Int = 0,
+        pathNode: Int32 = -1,
         leafStep: RawPathStep = .none
     ) throws -> String {
         let entry = entries[index]
         guard entry.tag == .string else {
-            throw scalarError(String.self, at: index, pathDepth: pathDepth, leafStep: leafStep)
+            throw scalarError(String.self, at: index, pathNode: pathNode, leafStep: leafStep)
         }
         let start = Int(entry.a)
         let len = Int(entry.b)
@@ -708,17 +747,17 @@ private struct JSONTape {
         mag: UInt64,
         expectedType: Any.Type,
         index: Int,
-        pathDepth: Int,
+        pathNode: Int32,
         leafStep: RawPathStep
     ) throws -> Int64 {
         if isNeg {
             if mag == 0 { return 0 }
             if mag <= UInt64(Int64.max) { return -Int64(mag) }
             if mag == UInt64(Int64.max) &+ 1 { return Int64.min }
-            throw numberDataCorrupted(expectedType, at: index, pathDepth: pathDepth, leafStep: leafStep)
+            throw numberDataCorrupted(expectedType, at: index, pathNode: pathNode, leafStep: leafStep)
         }
         guard mag <= UInt64(Int64.max) else {
-            throw numberDataCorrupted(expectedType, at: index, pathDepth: pathDepth, leafStep: leafStep)
+            throw numberDataCorrupted(expectedType, at: index, pathNode: pathNode, leafStep: leafStep)
         }
         return Int64(mag)
     }
@@ -727,20 +766,20 @@ private struct JSONTape {
     func decodeInt64(
         at index: Int,
         expectedType: Any.Type = Int64.self,
-        pathDepth: Int = 0,
+        pathNode: Int32 = -1,
         leafStep: RawPathStep = .none
     ) throws -> Int64 {
         let entry = entries[index]
         guard entry.tag == .number else {
-            throw scalarError(expectedType, at: index, pathDepth: pathDepth, leafStep: leafStep)
+            throw scalarError(expectedType, at: index, pathNode: pathNode, leafStep: leafStep)
         }
         if entry.flags != 0 {
             let start = Int(entry.a)
             let end = start &+ Int(entry.b)
             guard let (isNeg, mag) = JSONByteScanner.parseExactDecimalMagnitude(bytes: base, start: start, end: end) else {
-                throw numberDataCorrupted(expectedType, at: index, pathDepth: pathDepth, leafStep: leafStep)
+                throw numberDataCorrupted(expectedType, at: index, pathNode: pathNode, leafStep: leafStep)
             }
-            return try finishInt64(isNeg: isNeg, mag: mag, expectedType: expectedType, index: index, pathDepth: pathDepth, leafStep: leafStep)
+            return try finishInt64(isNeg: isNeg, mag: mag, expectedType: expectedType, index: index, pathNode: pathNode, leafStep: leafStep)
         }
         var p = Int(entry.a)
         let end = p &+ Int(entry.b)
@@ -756,25 +795,25 @@ private struct JSONTape {
         while p < end {
             let d = base[p] &- 0x30
             guard digits < 19 else {
-                throw numberDataCorrupted(expectedType, at: index, pathDepth: pathDepth, leafStep: leafStep)
+                throw numberDataCorrupted(expectedType, at: index, pathNode: pathNode, leafStep: leafStep)
             }
             mag = mag &* 10 &+ UInt64(d)
             digits &+= 1
             p &+= 1
         }
-        return try finishInt64(isNeg: isNeg, mag: mag, expectedType: expectedType, index: index, pathDepth: pathDepth, leafStep: leafStep)
+        return try finishInt64(isNeg: isNeg, mag: mag, expectedType: expectedType, index: index, pathNode: pathNode, leafStep: leafStep)
     }
 
     @inline(__always)
     func decodeSigned<T: FixedWidthInteger & SignedInteger>(
         _ type: T.Type,
         at index: Int,
-        pathDepth: Int = 0,
+        pathNode: Int32 = -1,
         leafStep: RawPathStep = .none
     ) throws -> T {
-        let v = try decodeInt64(at: index, expectedType: type, pathDepth: pathDepth, leafStep: leafStep)
+        let v = try decodeInt64(at: index, expectedType: type, pathNode: pathNode, leafStep: leafStep)
         guard let exact = T(exactly: v) else {
-            throw numberDataCorrupted(type, at: index, pathDepth: pathDepth, leafStep: leafStep)
+            throw numberDataCorrupted(type, at: index, pathNode: pathNode, leafStep: leafStep)
         }
         return exact
     }
@@ -783,12 +822,12 @@ private struct JSONTape {
     func decodeUnsigned<T: FixedWidthInteger & UnsignedInteger>(
         _ type: T.Type,
         at index: Int,
-        pathDepth: Int = 0,
+        pathNode: Int32 = -1,
         leafStep: RawPathStep = .none
     ) throws -> T {
-        let v = try decodeUInt64(at: index, expectedType: type, pathDepth: pathDepth, leafStep: leafStep)
+        let v = try decodeUInt64(at: index, expectedType: type, pathNode: pathNode, leafStep: leafStep)
         guard let exact = T(exactly: v) else {
-            throw numberDataCorrupted(type, at: index, pathDepth: pathDepth, leafStep: leafStep)
+            throw numberDataCorrupted(type, at: index, pathNode: pathNode, leafStep: leafStep)
         }
         return exact
     }
@@ -797,21 +836,21 @@ private struct JSONTape {
     func decodeUInt64(
         at index: Int,
         expectedType: Any.Type = UInt64.self,
-        pathDepth: Int = 0,
+        pathNode: Int32 = -1,
         leafStep: RawPathStep = .none
     ) throws -> UInt64 {
         let entry = entries[index]
         guard entry.tag == .number else {
-            throw scalarError(expectedType, at: index, pathDepth: pathDepth, leafStep: leafStep)
+            throw scalarError(expectedType, at: index, pathNode: pathNode, leafStep: leafStep)
         }
         if entry.flags != 0 {
             let start = Int(entry.a)
             let end = start &+ Int(entry.b)
             guard let (isNeg, mag) = JSONByteScanner.parseExactDecimalMagnitude(bytes: base, start: start, end: end) else {
-                throw numberDataCorrupted(expectedType, at: index, pathDepth: pathDepth, leafStep: leafStep)
+                throw numberDataCorrupted(expectedType, at: index, pathNode: pathNode, leafStep: leafStep)
             }
             if isNeg && mag != 0 {
-                throw numberDataCorrupted(expectedType, at: index, pathDepth: pathDepth, leafStep: leafStep)
+                throw numberDataCorrupted(expectedType, at: index, pathNode: pathNode, leafStep: leafStep)
             }
             return mag
         }
@@ -830,13 +869,13 @@ private struct JSONTape {
             let (m1, o1) = mag.multipliedReportingOverflow(by: 10)
             let (m2, o2) = m1.addingReportingOverflow(d)
             if o1 || o2 {
-                throw numberDataCorrupted(expectedType, at: index, pathDepth: pathDepth, leafStep: leafStep)
+                throw numberDataCorrupted(expectedType, at: index, pathNode: pathNode, leafStep: leafStep)
             }
             mag = m2
             p &+= 1
         }
         if isNeg && mag != 0 {
-            throw numberDataCorrupted(expectedType, at: index, pathDepth: pathDepth, leafStep: leafStep)
+            throw numberDataCorrupted(expectedType, at: index, pathNode: pathNode, leafStep: leafStep)
         }
         return mag
     }
@@ -845,12 +884,12 @@ private struct JSONTape {
     @inline(never)
     func decodeInt128(
         at index: Int,
-        pathDepth: Int = 0,
+        pathNode: Int32 = -1,
         leafStep: RawPathStep = .none
     ) throws -> Int128 {
         let entry = entries[index]
         guard entry.tag == .number else {
-            throw scalarError(Int128.self, at: index, pathDepth: pathDepth, leafStep: leafStep)
+            throw scalarError(Int128.self, at: index, pathNode: pathNode, leafStep: leafStep)
         }
         let isNeg: Bool
         var mag: UInt128 = 0
@@ -858,7 +897,7 @@ private struct JSONTape {
             let start = Int(entry.a)
             let end = start &+ Int(entry.b)
             guard let parsed = JSONByteScanner.parseExactDecimalMagnitude128(bytes: base, start: start, end: end) else {
-                throw numberDataCorrupted(Int128.self, at: index, pathDepth: pathDepth, leafStep: leafStep)
+                throw numberDataCorrupted(Int128.self, at: index, pathNode: pathNode, leafStep: leafStep)
             }
             isNeg = parsed.isNegative
             mag = parsed.magnitude
@@ -876,7 +915,7 @@ private struct JSONTape {
                 let (m1, o1) = mag.multipliedReportingOverflow(by: 10)
                 let (m2, o2) = m1.addingReportingOverflow(d)
                 if o1 || o2 {
-                    throw numberDataCorrupted(Int128.self, at: index, pathDepth: pathDepth, leafStep: leafStep)
+                    throw numberDataCorrupted(Int128.self, at: index, pathNode: pathNode, leafStep: leafStep)
                 }
                 mag = m2
                 p &+= 1
@@ -886,10 +925,10 @@ private struct JSONTape {
             if mag == 0 { return 0 }
             if mag <= UInt128(Int128.max) { return -Int128(mag) }
             if mag == UInt128(Int128.max) &+ 1 { return Int128.min }
-            throw numberDataCorrupted(Int128.self, at: index, pathDepth: pathDepth, leafStep: leafStep)
+            throw numberDataCorrupted(Int128.self, at: index, pathNode: pathNode, leafStep: leafStep)
         }
         guard mag <= UInt128(Int128.max) else {
-            throw numberDataCorrupted(Int128.self, at: index, pathDepth: pathDepth, leafStep: leafStep)
+            throw numberDataCorrupted(Int128.self, at: index, pathNode: pathNode, leafStep: leafStep)
         }
         return Int128(mag)
     }
@@ -898,12 +937,12 @@ private struct JSONTape {
     @inline(never)
     func decodeUInt128(
         at index: Int,
-        pathDepth: Int = 0,
+        pathNode: Int32 = -1,
         leafStep: RawPathStep = .none
     ) throws -> UInt128 {
         let entry = entries[index]
         guard entry.tag == .number else {
-            throw scalarError(UInt128.self, at: index, pathDepth: pathDepth, leafStep: leafStep)
+            throw scalarError(UInt128.self, at: index, pathNode: pathNode, leafStep: leafStep)
         }
         let isNeg: Bool
         var mag: UInt128 = 0
@@ -911,7 +950,7 @@ private struct JSONTape {
             let start = Int(entry.a)
             let end = start &+ Int(entry.b)
             guard let parsed = JSONByteScanner.parseExactDecimalMagnitude128(bytes: base, start: start, end: end) else {
-                throw numberDataCorrupted(UInt128.self, at: index, pathDepth: pathDepth, leafStep: leafStep)
+                throw numberDataCorrupted(UInt128.self, at: index, pathNode: pathNode, leafStep: leafStep)
             }
             isNeg = parsed.isNegative
             mag = parsed.magnitude
@@ -929,14 +968,14 @@ private struct JSONTape {
                 let (m1, o1) = mag.multipliedReportingOverflow(by: 10)
                 let (m2, o2) = m1.addingReportingOverflow(d)
                 if o1 || o2 {
-                    throw numberDataCorrupted(UInt128.self, at: index, pathDepth: pathDepth, leafStep: leafStep)
+                    throw numberDataCorrupted(UInt128.self, at: index, pathNode: pathNode, leafStep: leafStep)
                 }
                 mag = m2
                 p &+= 1
             }
         }
         if isNeg && mag != 0 {
-            throw numberDataCorrupted(UInt128.self, at: index, pathDepth: pathDepth, leafStep: leafStep)
+            throw numberDataCorrupted(UInt128.self, at: index, pathNode: pathNode, leafStep: leafStep)
         }
         return mag
     }
@@ -956,12 +995,12 @@ private struct JSONTape {
     private func scanDecimalComponents(
         at index: Int,
         expectedType: Any.Type,
-        pathDepth: Int,
+        pathNode: Int32,
         leafStep: RawPathStep
     ) throws -> ScannedDecimal {
         let entry = entries[index]
         guard entry.tag == .number else {
-            throw scalarError(expectedType, at: index, pathDepth: pathDepth, leafStep: leafStep)
+            throw scalarError(expectedType, at: index, pathNode: pathNode, leafStep: leafStep)
         }
         let start = Int(entry.a)
         let end = start &+ Int(entry.b)
@@ -1049,10 +1088,10 @@ private struct JSONTape {
     @inline(__always)
     func decodeFloat(
         at index: Int,
-        pathDepth: Int = 0,
+        pathNode: Int32 = -1,
         leafStep: RawPathStep = .none
     ) throws -> Float {
-        let dec = try scanDecimalComponents(at: index, expectedType: Float.self, pathDepth: pathDepth, leafStep: leafStep)
+        let dec = try scanDecimalComponents(at: index, expectedType: Float.self, pathNode: pathNode, leafStep: leafStep)
         do {
             return try JSONByteScanner.finalizeFloat(
                 bytes: base,
@@ -1066,17 +1105,17 @@ private struct JSONTape {
                 expOverflowed: dec.expOverflowed
             )
         } catch {
-            throw numberDataCorrupted(Float.self, at: index, pathDepth: pathDepth, leafStep: leafStep)
+            throw numberDataCorrupted(Float.self, at: index, pathNode: pathNode, leafStep: leafStep)
         }
     }
 
     @inline(__always)
     func decodeDouble(
         at index: Int,
-        pathDepth: Int = 0,
+        pathNode: Int32 = -1,
         leafStep: RawPathStep = .none
     ) throws -> Double {
-        let dec = try scanDecimalComponents(at: index, expectedType: Double.self, pathDepth: pathDepth, leafStep: leafStep)
+        let dec = try scanDecimalComponents(at: index, expectedType: Double.self, pathNode: pathNode, leafStep: leafStep)
         do {
             return try JSONByteScanner.finalizeDouble(
                 bytes: base,
@@ -1090,7 +1129,7 @@ private struct JSONTape {
                 expOverflowed: dec.expOverflowed
             )
         } catch {
-            throw numberDataCorrupted(Double.self, at: index, pathDepth: pathDepth, leafStep: leafStep)
+            throw numberDataCorrupted(Double.self, at: index, pathNode: pathNode, leafStep: leafStep)
         }
     }
 
@@ -1146,7 +1185,7 @@ private struct JSONTape {
         initialCapacity: Int,
         ownsInitialEntries: Bool,
         inlineSlots: UnsafeMutablePointer<KeyedLookupSlot>,
-        inlinePath: UnsafeMutablePointer<RawPathStep>,
+        inlinePathNodes: UnsafeMutablePointer<PathNode>,
         maxDepth: Int
     ) throws -> JSONTape {
         var builder = TapeBuilder(
@@ -1180,7 +1219,7 @@ private struct JSONTape {
             entryCount: builder.entryCount,
             ownsEntries: builder.ownsEntries,
             inlineSlots: inlineSlots,
-            inlinePath: inlinePath,
+            inlinePathNodes: inlinePathNodes,
             maxDepth: maxDepth
         )
     }
@@ -1463,15 +1502,16 @@ private struct PopTapeDecoder: Decoder {
     let tape: UnsafeMutablePointer<JSONTape>
     let index: Int
     let depth: Int
+    let pathNode: Int32
     let dateStrategy: PopJSONDecoder.DateDecodingStrategy
     let dataStrategy: PopJSONDecoder.DataDecodingStrategy
-    var codingPath: [any CodingKey] { tape.pointee.materializeCodingPath(depth: depth) }
+    var codingPath: [any CodingKey] { tape.pointee.materializeCodingPath(pathNode: pathNode) }
     var userInfo: [CodingUserInfoKey: Any] { [:] }
 
     func container<Key: CodingKey>(keyedBy type: Key.Type) throws -> KeyedDecodingContainer<Key> {
         let entry = tape.pointee.entries[index]
         guard entry.tag == .object else {
-            throw tape.pointee.scalarError([String: Any].self, at: index, pathDepth: depth, leafStep: .none)
+            throw tape.pointee.scalarError([String: Any].self, at: index, pathNode: pathNode, leafStep: .none)
         }
         let memberCount = Int(entry.a)
         let lookupSlot: UnsafeMutablePointer<KeyedLookupSlot>?
@@ -1495,6 +1535,7 @@ private struct PopTapeDecoder: Decoder {
             memberCount: memberCount,
             bloom: entry.aux,
             depth: depth,
+            pathNode: pathNode,
             lookupSlot: lookupSlot,
             dateStrategy: dateStrategy,
             dataStrategy: dataStrategy
@@ -1504,7 +1545,7 @@ private struct PopTapeDecoder: Decoder {
     func unkeyedContainer() throws -> any UnkeyedDecodingContainer {
         let entry = tape.pointee.entries[index]
         guard entry.tag == .array else {
-            throw tape.pointee.scalarError([Any].self, at: index, pathDepth: depth, leafStep: .none)
+            throw tape.pointee.scalarError([Any].self, at: index, pathNode: pathNode, leafStep: .none)
         }
         return PopTapeUnkeyedDecodingContainer(
             tape: tape,
@@ -1512,6 +1553,7 @@ private struct PopTapeDecoder: Decoder {
             count: Int(entry.a),
             endIndex: Int(entry.b),
             depth: depth,
+            pathNode: pathNode,
             dateStrategy: dateStrategy,
             dataStrategy: dataStrategy
         )
@@ -1522,6 +1564,7 @@ private struct PopTapeDecoder: Decoder {
             tape: tape,
             index: index,
             depth: depth,
+            pathNode: pathNode,
             dateStrategy: dateStrategy,
             dataStrategy: dataStrategy
         )
@@ -1565,10 +1608,10 @@ private struct PopTapeDecoder: Decoder {
             }
         case .string:
             if type == String.self {
-                return try tape.pointee.decodeString(at: idx, pathDepth: depth) as! T
+                return try tape.pointee.decodeString(at: idx, pathNode: pathNode) as! T
             }
             if type == JSONValue.self {
-                return JSONValue.string(try tape.pointee.decodeString(at: idx, pathDepth: depth)) as! T
+                return JSONValue.string(try tape.pointee.decodeString(at: idx, pathNode: pathNode)) as! T
             }
             if type == URL.self {
                 return try decodeURL(at: idx) as! T
@@ -1581,27 +1624,27 @@ private struct PopTapeDecoder: Decoder {
             }
         case .number:
             if type == Double.self {
-                return try tape.pointee.decodeDouble(at: idx, pathDepth: depth) as! T
+                return try tape.pointee.decodeDouble(at: idx, pathNode: pathNode) as! T
             }
             if type == Int.self {
-                return try tape.pointee.decodeSigned(Int.self, at: idx, pathDepth: depth) as! T
+                return try tape.pointee.decodeSigned(Int.self, at: idx, pathNode: pathNode) as! T
             }
             if type == Int64.self {
-                return try tape.pointee.decodeInt64(at: idx, pathDepth: depth) as! T
+                return try tape.pointee.decodeInt64(at: idx, pathNode: pathNode) as! T
             }
             if type == Float.self {
-                return try tape.pointee.decodeFloat(at: idx, pathDepth: depth) as! T
+                return try tape.pointee.decodeFloat(at: idx, pathNode: pathNode) as! T
             }
             if #available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *) {
                 if type == Int128.self {
-                    return try tape.pointee.decodeInt128(at: idx, pathDepth: depth) as! T
+                    return try tape.pointee.decodeInt128(at: idx, pathNode: pathNode) as! T
                 }
                 if type == UInt128.self {
-                    return try tape.pointee.decodeUInt128(at: idx, pathDepth: depth) as! T
+                    return try tape.pointee.decodeUInt128(at: idx, pathNode: pathNode) as! T
                 }
             }
             if type == JSONValue.self {
-                return JSONValue.number(try tape.pointee.decodeDouble(at: idx, pathDepth: depth)) as! T
+                return JSONValue.number(try tape.pointee.decodeDouble(at: idx, pathNode: pathNode)) as! T
             }
             if type == Date.self {
                 return try decodeNumericDate(at: idx) as! T
@@ -1618,7 +1661,7 @@ private struct PopTapeDecoder: Decoder {
         case .null:
             if type == JSONValue.self { return JSONValue.null as! T }
             if type == URL.self || type == Data.self || type == Date.self || type == Decimal.self {
-                throw tape.pointee.scalarError(type, at: idx, pathDepth: depth, leafStep: .none)
+                throw tape.pointee.scalarError(type, at: idx, pathNode: pathNode, leafStep: .none)
             }
         }
 
@@ -1629,6 +1672,7 @@ private struct PopTapeDecoder: Decoder {
             tape: tape,
             index: idx,
             depth: depth,
+            pathNode: pathNode,
             dateStrategy: dateStrategy,
             dataStrategy: dataStrategy
         )
@@ -1645,7 +1689,7 @@ private struct PopTapeDecoder: Decoder {
 
     @inline(never)
     private func decodeURL(at idx: Int) throws -> URL {
-        let str = try tape.pointee.decodeString(at: idx, pathDepth: depth)
+        let str = try tape.pointee.decodeString(at: idx, pathNode: pathNode)
         guard let url = URL(string: str) else {
             throw DecodingError.dataCorrupted(.init(codingPath: codingPath, debugDescription: "Invalid URL"))
         }
@@ -1654,7 +1698,7 @@ private struct PopTapeDecoder: Decoder {
 
     @inline(never)
     private func decodeBase64Data(at idx: Int) throws -> Data {
-        let str = try tape.pointee.decodeString(at: idx, pathDepth: depth)
+        let str = try tape.pointee.decodeString(at: idx, pathNode: pathNode)
         guard let data = Data(base64Encoded: str) else {
             throw DecodingError.dataCorrupted(.init(codingPath: codingPath, debugDescription: "Invalid base64"))
         }
@@ -1663,7 +1707,7 @@ private struct PopTapeDecoder: Decoder {
 
     @inline(never)
     private func decodeISO8601Date(at idx: Int) throws -> Date {
-        let str = try tape.pointee.decodeString(at: idx, pathDepth: depth)
+        let str = try tape.pointee.decodeString(at: idx, pathNode: pathNode)
         if let date = try? Date.ISO8601FormatStyle().parse(str) {
             return date
         }
@@ -1677,11 +1721,11 @@ private struct PopTapeDecoder: Decoder {
     private func decodeNumericDate(at idx: Int) throws -> Date {
         switch dateStrategy {
         case .deferredToDate:
-            return Date(timeIntervalSinceReferenceDate: try tape.pointee.decodeDouble(at: idx, pathDepth: depth))
+            return Date(timeIntervalSinceReferenceDate: try tape.pointee.decodeDouble(at: idx, pathNode: pathNode))
         case .secondsSince1970:
-            return Date(timeIntervalSince1970: try tape.pointee.decodeDouble(at: idx, pathDepth: depth))
+            return Date(timeIntervalSince1970: try tape.pointee.decodeDouble(at: idx, pathNode: pathNode))
         case .millisecondsSince1970:
-            return Date(timeIntervalSince1970: try tape.pointee.decodeDouble(at: idx, pathDepth: depth) / 1000.0)
+            return Date(timeIntervalSince1970: try tape.pointee.decodeDouble(at: idx, pathNode: pathNode) / 1000.0)
         case .iso8601:
             throw DecodingError.typeMismatch(
                 Date.self,
@@ -1697,7 +1741,7 @@ private struct PopTapeDecoder: Decoder {
             decoding: UnsafeBufferPointer(start: tape.pointee.base.advanced(by: Int(entry.a)), count: Int(entry.b)),
             as: UTF8.self
         )
-        guard let dec = Decimal(string: str, locale: Locale(identifier: "en_US_POSIX")) else {
+        guard let dec = Decimal(string: str, locale: Locale(identifier: "en_US_POSIX")), !dec.isNaN else {
             throw DecodingError.dataCorrupted(
                 .init(codingPath: codingPath, debugDescription: "Invalid Decimal number <\(str)>")
             )
@@ -1711,9 +1755,9 @@ private struct PopTapeDecoder: Decoder {
         out.reserveCapacity(Int(entry.a))
         var cur = idx &+ 1
         let end = Int(entry.b)
-        var elemIdx: Int32 = 0
+        var elemIdx = 0
         while cur < end {
-            out.append(try tape.pointee.decodeDouble(at: cur, pathDepth: depth, leafStep: .arrayIndex(elemIdx)))
+            out.append(try tape.pointee.decodeDouble(at: cur, pathNode: pathNode, leafStep: .arrayIndex(elemIdx)))
             cur = tape.pointee.nextIndex(after: cur)
             elemIdx &+= 1
         }
@@ -1726,16 +1770,19 @@ private struct PopTapeDecoder: Decoder {
         out.reserveCapacity(Int(entry.a))
         var cur = idx &+ 1
         let end = Int(entry.b)
-        var elemIdx: Int32 = 0
+        var elemIdx = 0
         while cur < end {
             guard tape.pointee.entries[cur].tag == .array else {
-                throw tape.pointee.scalarError([Double].self, at: cur, pathDepth: depth, leafStep: .arrayIndex(elemIdx))
+                throw tape.pointee.scalarError([Double].self, at: cur, pathNode: pathNode, leafStep: .arrayIndex(elemIdx))
             }
-            tape.pointee.setPathStep(at: depth, step: .arrayIndex(elemIdx))
+            let savedNodes = tape.pointee.pathNodeCount
+            let rowNode = tape.pointee.pushPathNode(parent: pathNode, step: .arrayIndex(elemIdx))
+            defer { tape.pointee.pathNodeCount = savedNodes }
             let rowDecoder = PopTapeDecoder(
                 tape: tape,
                 index: cur,
                 depth: depth &+ 1,
+                pathNode: rowNode,
                 dateStrategy: dateStrategy,
                 dataStrategy: dataStrategy
             )
@@ -1752,9 +1799,9 @@ private struct PopTapeDecoder: Decoder {
         out.reserveCapacity(Int(entry.a))
         var cur = idx &+ 1
         let end = Int(entry.b)
-        var elemIdx: Int32 = 0
+        var elemIdx = 0
         while cur < end {
-            out.append(try tape.pointee.decodeString(at: cur, pathDepth: depth, leafStep: .arrayIndex(elemIdx)))
+            out.append(try tape.pointee.decodeString(at: cur, pathNode: pathNode, leafStep: .arrayIndex(elemIdx)))
             cur = tape.pointee.nextIndex(after: cur)
             elemIdx &+= 1
         }
@@ -1767,9 +1814,9 @@ private struct PopTapeDecoder: Decoder {
         out.reserveCapacity(Int(entry.a))
         var cur = idx &+ 1
         let end = Int(entry.b)
-        var elemIdx: Int32 = 0
+        var elemIdx = 0
         while cur < end {
-            out.append(try tape.pointee.decodeSigned(Int.self, at: cur, pathDepth: depth, leafStep: .arrayIndex(elemIdx)))
+            out.append(try tape.pointee.decodeSigned(Int.self, at: cur, pathNode: pathNode, leafStep: .arrayIndex(elemIdx)))
             cur = tape.pointee.nextIndex(after: cur)
             elemIdx &+= 1
         }
@@ -1814,10 +1861,11 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
     let memberCount: Int
     let bloom: UInt16
     let depth: Int
+    let pathNode: Int32
     let lookupSlot: UnsafeMutablePointer<KeyedLookupSlot>?
     let dateStrategy: PopJSONDecoder.DateDecodingStrategy
     let dataStrategy: PopJSONDecoder.DataDecodingStrategy
-    var codingPath: [any CodingKey] { tape.pointee.materializeCodingPath(depth: depth) }
+    var codingPath: [any CodingKey] { tape.pointee.materializeCodingPath(pathNode: pathNode) }
 
     var allKeys: [Key] {
         var keys: [Key] = []
@@ -1981,46 +2029,49 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
 
     func decode(_ type: Bool.Type, forKey key: Key) throws -> Bool {
         let idx = try requireValueIndex(forKey: key)
-        return try tape.pointee.decodeBool(at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1)))
+        return try tape.pointee.decodeBool(at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue))
     }
 
     func decode(_ type: String.Type, forKey key: Key) throws -> String {
         let idx = try requireValueIndex(forKey: key)
-        return try tape.pointee.decodeString(at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1)))
+        return try tape.pointee.decodeString(at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue))
     }
 
     func decode(_ type: Double.Type, forKey key: Key) throws -> Double {
         let idx = try requireValueIndex(forKey: key)
-        return try tape.pointee.decodeDouble(at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1)))
+        return try tape.pointee.decodeDouble(at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue))
     }
 
     func decode(_ type: Float.Type, forKey key: Key) throws -> Float {
         let idx = try requireValueIndex(forKey: key)
-        return try tape.pointee.decodeFloat(at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1)))
+        return try tape.pointee.decodeFloat(at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue))
     }
 
-    func decode(_ type: Int.Type, forKey key: Key) throws -> Int { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeSigned(Int.self, at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
-    func decode(_ type: Int8.Type, forKey key: Key) throws -> Int8 { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeSigned(Int8.self, at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
-    func decode(_ type: Int16.Type, forKey key: Key) throws -> Int16 { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeSigned(Int16.self, at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
-    func decode(_ type: Int32.Type, forKey key: Key) throws -> Int32 { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeSigned(Int32.self, at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
-    func decode(_ type: Int64.Type, forKey key: Key) throws -> Int64 { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeInt64(at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
-    func decode(_ type: UInt.Type, forKey key: Key) throws -> UInt { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeUnsigned(UInt.self, at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
-    func decode(_ type: UInt8.Type, forKey key: Key) throws -> UInt8 { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeUnsigned(UInt8.self, at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
-    func decode(_ type: UInt16.Type, forKey key: Key) throws -> UInt16 { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeUnsigned(UInt16.self, at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
-    func decode(_ type: UInt32.Type, forKey key: Key) throws -> UInt32 { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeUnsigned(UInt32.self, at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
-    func decode(_ type: UInt64.Type, forKey key: Key) throws -> UInt64 { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeUInt64(at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
+    func decode(_ type: Int.Type, forKey key: Key) throws -> Int { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeSigned(Int.self, at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
+    func decode(_ type: Int8.Type, forKey key: Key) throws -> Int8 { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeSigned(Int8.self, at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
+    func decode(_ type: Int16.Type, forKey key: Key) throws -> Int16 { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeSigned(Int16.self, at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
+    func decode(_ type: Int32.Type, forKey key: Key) throws -> Int32 { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeSigned(Int32.self, at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
+    func decode(_ type: Int64.Type, forKey key: Key) throws -> Int64 { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeInt64(at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
+    func decode(_ type: UInt.Type, forKey key: Key) throws -> UInt { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeUnsigned(UInt.self, at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
+    func decode(_ type: UInt8.Type, forKey key: Key) throws -> UInt8 { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeUnsigned(UInt8.self, at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
+    func decode(_ type: UInt16.Type, forKey key: Key) throws -> UInt16 { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeUnsigned(UInt16.self, at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
+    func decode(_ type: UInt32.Type, forKey key: Key) throws -> UInt32 { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeUnsigned(UInt32.self, at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
+    func decode(_ type: UInt64.Type, forKey key: Key) throws -> UInt64 { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeUInt64(at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
     @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
-    func decode(_ type: Int128.Type, forKey key: Key) throws -> Int128 { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeInt128(at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
+    func decode(_ type: Int128.Type, forKey key: Key) throws -> Int128 { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeInt128(at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
     @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
-    func decode(_ type: UInt128.Type, forKey key: Key) throws -> UInt128 { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeUInt128(at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
+    func decode(_ type: UInt128.Type, forKey key: Key) throws -> UInt128 { let idx = try requireValueIndex(forKey: key); return try tape.pointee.decodeUInt128(at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
 
     func decode<T: Decodable>(_ type: T.Type, forKey key: Key) throws -> T {
         let idx = try requireValueIndex(forKey: key)
-        tape.pointee.setPathStep(at: depth, step: .keyIndex(Int32(idx &- 1)))
+        let savedNodes = tape.pointee.pathNodeCount
+        let childNode = tape.pointee.pushPathNode(parent: pathNode, step: .keyIndex(Int32(idx &- 1), intValue: key.intValue))
+        defer { tape.pointee.pathNodeCount = savedNodes }
         let decoder = PopTapeDecoder(
             tape: tape,
             index: idx,
             depth: depth &+ 1,
+            pathNode: childNode,
             dateStrategy: dateStrategy,
             dataStrategy: dataStrategy
         )
@@ -2036,46 +2087,49 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
     // Complete set of single-lookup decodeIfPresent overloads.
     func decodeIfPresent(_ type: String.Type, forKey key: Key) throws -> String? {
         guard let idx = presentValueIndex(forKey: key) else { return nil }
-        return try tape.pointee.decodeString(at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1)))
+        return try tape.pointee.decodeString(at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue))
     }
 
     func decodeIfPresent(_ type: Bool.Type, forKey key: Key) throws -> Bool? {
         guard let idx = presentValueIndex(forKey: key) else { return nil }
-        return try tape.pointee.decodeBool(at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1)))
+        return try tape.pointee.decodeBool(at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue))
     }
 
     func decodeIfPresent(_ type: Double.Type, forKey key: Key) throws -> Double? {
         guard let idx = presentValueIndex(forKey: key) else { return nil }
-        return try tape.pointee.decodeDouble(at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1)))
+        return try tape.pointee.decodeDouble(at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue))
     }
 
     func decodeIfPresent(_ type: Float.Type, forKey key: Key) throws -> Float? {
         guard let idx = presentValueIndex(forKey: key) else { return nil }
-        return try tape.pointee.decodeFloat(at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1)))
+        return try tape.pointee.decodeFloat(at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue))
     }
 
-    func decodeIfPresent(_ type: Int.Type, forKey key: Key) throws -> Int? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeSigned(Int.self, at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
-    func decodeIfPresent(_ type: Int8.Type, forKey key: Key) throws -> Int8? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeSigned(Int8.self, at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
-    func decodeIfPresent(_ type: Int16.Type, forKey key: Key) throws -> Int16? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeSigned(Int16.self, at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
-    func decodeIfPresent(_ type: Int32.Type, forKey key: Key) throws -> Int32? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeSigned(Int32.self, at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
-    func decodeIfPresent(_ type: Int64.Type, forKey key: Key) throws -> Int64? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeInt64(at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
-    func decodeIfPresent(_ type: UInt.Type, forKey key: Key) throws -> UInt? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeUnsigned(UInt.self, at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
-    func decodeIfPresent(_ type: UInt8.Type, forKey key: Key) throws -> UInt8? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeUnsigned(UInt8.self, at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
-    func decodeIfPresent(_ type: UInt16.Type, forKey key: Key) throws -> UInt16? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeUnsigned(UInt16.self, at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
-    func decodeIfPresent(_ type: UInt32.Type, forKey key: Key) throws -> UInt32? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeUnsigned(UInt32.self, at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
-    func decodeIfPresent(_ type: UInt64.Type, forKey key: Key) throws -> UInt64? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeUInt64(at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
+    func decodeIfPresent(_ type: Int.Type, forKey key: Key) throws -> Int? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeSigned(Int.self, at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
+    func decodeIfPresent(_ type: Int8.Type, forKey key: Key) throws -> Int8? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeSigned(Int8.self, at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
+    func decodeIfPresent(_ type: Int16.Type, forKey key: Key) throws -> Int16? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeSigned(Int16.self, at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
+    func decodeIfPresent(_ type: Int32.Type, forKey key: Key) throws -> Int32? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeSigned(Int32.self, at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
+    func decodeIfPresent(_ type: Int64.Type, forKey key: Key) throws -> Int64? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeInt64(at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
+    func decodeIfPresent(_ type: UInt.Type, forKey key: Key) throws -> UInt? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeUnsigned(UInt.self, at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
+    func decodeIfPresent(_ type: UInt8.Type, forKey key: Key) throws -> UInt8? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeUnsigned(UInt8.self, at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
+    func decodeIfPresent(_ type: UInt16.Type, forKey key: Key) throws -> UInt16? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeUnsigned(UInt16.self, at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
+    func decodeIfPresent(_ type: UInt32.Type, forKey key: Key) throws -> UInt32? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeUnsigned(UInt32.self, at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
+    func decodeIfPresent(_ type: UInt64.Type, forKey key: Key) throws -> UInt64? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeUInt64(at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
     @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
-    func decodeIfPresent(_ type: Int128.Type, forKey key: Key) throws -> Int128? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeInt128(at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
+    func decodeIfPresent(_ type: Int128.Type, forKey key: Key) throws -> Int128? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeInt128(at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
     @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
-    func decodeIfPresent(_ type: UInt128.Type, forKey key: Key) throws -> UInt128? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeUInt128(at: idx, pathDepth: depth, leafStep: .keyIndex(Int32(idx &- 1))) }
+    func decodeIfPresent(_ type: UInt128.Type, forKey key: Key) throws -> UInt128? { guard let idx = presentValueIndex(forKey: key) else { return nil }; return try tape.pointee.decodeUInt128(at: idx, pathNode: pathNode, leafStep: .keyIndex(Int32(idx &- 1), intValue: key.intValue)) }
 
     func decodeIfPresent<T: Decodable>(_ type: T.Type, forKey key: Key) throws -> T? {
         guard let idx = presentValueIndex(forKey: key) else { return nil }
-        tape.pointee.setPathStep(at: depth, step: .keyIndex(Int32(idx &- 1)))
+        let savedNodes = tape.pointee.pathNodeCount
+        let childNode = tape.pointee.pushPathNode(parent: pathNode, step: .keyIndex(Int32(idx &- 1), intValue: key.intValue))
+        defer { tape.pointee.pathNodeCount = savedNodes }
         let decoder = PopTapeDecoder(
             tape: tape,
             index: idx,
             depth: depth &+ 1,
+            pathNode: childNode,
             dateStrategy: dateStrategy,
             dataStrategy: dataStrategy
         )
@@ -2087,11 +2141,12 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
         forKey key: Key
     ) throws -> KeyedDecodingContainer<NestedKey> {
         let idx = try requireValueIndex(forKey: key)
-        tape.pointee.setPathStep(at: depth, step: .keyIndex(Int32(idx &- 1)))
+        let childNode = tape.pointee.pushPathNode(parent: pathNode, step: .keyIndex(Int32(idx &- 1), intValue: key.intValue))
         let decoder = PopTapeDecoder(
             tape: tape,
             index: idx,
             depth: depth &+ 1,
+            pathNode: childNode,
             dateStrategy: dateStrategy,
             dataStrategy: dataStrategy
         )
@@ -2100,11 +2155,12 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
 
     func nestedUnkeyedContainer(forKey key: Key) throws -> any UnkeyedDecodingContainer {
         let idx = try requireValueIndex(forKey: key)
-        tape.pointee.setPathStep(at: depth, step: .keyIndex(Int32(idx &- 1)))
+        let childNode = tape.pointee.pushPathNode(parent: pathNode, step: .keyIndex(Int32(idx &- 1), intValue: key.intValue))
         let decoder = PopTapeDecoder(
             tape: tape,
             index: idx,
             depth: depth &+ 1,
+            pathNode: childNode,
             dateStrategy: dateStrategy,
             dataStrategy: dataStrategy
         )
@@ -2113,13 +2169,14 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
 
     func superDecoder() throws -> any Decoder {
         guard let idx = findValueIndex(forKey: "super") else {
-            return PopNullDecoder(codingPath: tape.pointee.materializeCodingPath(depth: depth, appending: PopCodingKey.super))
+            return PopNullDecoder(codingPath: tape.pointee.materializeCodingPath(pathNode: pathNode, appending: PopCodingKey.super))
         }
-        tape.pointee.setPathStep(at: depth, step: .keyIndex(Int32(idx &- 1)))
+        let childNode = tape.pointee.pushPathNode(parent: pathNode, step: .keyIndex(Int32(idx &- 1)))
         return PopTapeDecoder(
             tape: tape,
             index: idx,
             depth: depth &+ 1,
+            pathNode: childNode,
             dateStrategy: dateStrategy,
             dataStrategy: dataStrategy
         )
@@ -2127,13 +2184,14 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
 
     func superDecoder(forKey key: Key) throws -> any Decoder {
         guard let idx = findValueIndex(forKey: key.stringValue) else {
-            return PopNullDecoder(codingPath: tape.pointee.materializeCodingPath(depth: depth, appending: key))
+            return PopNullDecoder(codingPath: tape.pointee.materializeCodingPath(pathNode: pathNode, appending: key))
         }
-        tape.pointee.setPathStep(at: depth, step: .keyIndex(Int32(idx &- 1)))
+        let childNode = tape.pointee.pushPathNode(parent: pathNode, step: .keyIndex(Int32(idx &- 1), intValue: key.intValue))
         return PopTapeDecoder(
             tape: tape,
             index: idx,
             depth: depth &+ 1,
+            pathNode: childNode,
             dateStrategy: dateStrategy,
             dataStrategy: dataStrategy
         )
@@ -2210,9 +2268,10 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
     let count: Int?
     let endIndex: Int
     let depth: Int
+    let pathNode: Int32
     let dateStrategy: PopJSONDecoder.DateDecodingStrategy
     let dataStrategy: PopJSONDecoder.DataDecodingStrategy
-    var codingPath: [any CodingKey] { tape.pointee.materializeCodingPath(depth: depth) }
+    var codingPath: [any CodingKey] { tape.pointee.materializeCodingPath(pathNode: pathNode) }
     var currentIndex: Int = 0
     var tapeCursor: Int
 
@@ -2222,6 +2281,7 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
         count: Int,
         endIndex: Int,
         depth: Int,
+        pathNode: Int32,
         dateStrategy: PopJSONDecoder.DateDecodingStrategy,
         dataStrategy: PopJSONDecoder.DataDecodingStrategy
     ) {
@@ -2230,6 +2290,7 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
         self.count = count
         self.endIndex = endIndex
         self.depth = depth
+        self.pathNode = pathNode
         self.dateStrategy = dateStrategy
         self.dataStrategy = dataStrategy
         self.tapeCursor = arrayIndex &+ 1
@@ -2243,7 +2304,7 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
             throw DecodingError.valueNotFound(
                 Any.self,
                 .init(
-                    codingPath: tape.pointee.materializeCodingPath(depth: depth, leafStep: .arrayIndex(Int32(currentIndex))),
+                    codingPath: tape.pointee.materializeCodingPath(pathNode: pathNode, leafStep: .arrayIndex(currentIndex)),
                     debugDescription: "Unkeyed container is at end"
                 )
             )
@@ -2258,9 +2319,9 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
     }
 
     @inline(__always)
-    private mutating func decodeCurrent<R>(_ body: (UnsafeMutablePointer<JSONTape>, Int, Int, Int32) throws -> R) throws -> R {
+    private mutating func decodeCurrent<R>(_ body: (UnsafeMutablePointer<JSONTape>, Int, Int32, Int) throws -> R) throws -> R {
         let idx = try peekValueIndex()
-        let result = try body(tape, idx, depth, Int32(currentIndex))
+        let result = try body(tape, idx, pathNode, currentIndex)
         advanceCursor(past: idx)
         return result
     }
@@ -2276,43 +2337,46 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
     }
 
     mutating func decode(_ type: Bool.Type) throws -> Bool {
-        try decodeCurrent { try $0.pointee.decodeBool(at: $1, pathDepth: $2, leafStep: .arrayIndex($3)) }
+        try decodeCurrent { try $0.pointee.decodeBool(at: $1, pathNode: $2, leafStep: .arrayIndex($3)) }
     }
 
     mutating func decode(_ type: String.Type) throws -> String {
-        try decodeCurrent { try $0.pointee.decodeString(at: $1, pathDepth: $2, leafStep: .arrayIndex($3)) }
+        try decodeCurrent { try $0.pointee.decodeString(at: $1, pathNode: $2, leafStep: .arrayIndex($3)) }
     }
 
     mutating func decode(_ type: Double.Type) throws -> Double {
-        try decodeCurrent { try $0.pointee.decodeDouble(at: $1, pathDepth: $2, leafStep: .arrayIndex($3)) }
+        try decodeCurrent { try $0.pointee.decodeDouble(at: $1, pathNode: $2, leafStep: .arrayIndex($3)) }
     }
 
     mutating func decode(_ type: Float.Type) throws -> Float {
-        try decodeCurrent { try $0.pointee.decodeFloat(at: $1, pathDepth: $2, leafStep: .arrayIndex($3)) }
+        try decodeCurrent { try $0.pointee.decodeFloat(at: $1, pathNode: $2, leafStep: .arrayIndex($3)) }
     }
 
-    mutating func decode(_ type: Int.Type) throws -> Int { try decodeCurrent { try $0.pointee.decodeSigned(Int.self, at: $1, pathDepth: $2, leafStep: .arrayIndex($3)) } }
-    mutating func decode(_ type: Int8.Type) throws -> Int8 { try decodeCurrent { try $0.pointee.decodeSigned(Int8.self, at: $1, pathDepth: $2, leafStep: .arrayIndex($3)) } }
-    mutating func decode(_ type: Int16.Type) throws -> Int16 { try decodeCurrent { try $0.pointee.decodeSigned(Int16.self, at: $1, pathDepth: $2, leafStep: .arrayIndex($3)) } }
-    mutating func decode(_ type: Int32.Type) throws -> Int32 { try decodeCurrent { try $0.pointee.decodeSigned(Int32.self, at: $1, pathDepth: $2, leafStep: .arrayIndex($3)) } }
-    mutating func decode(_ type: Int64.Type) throws -> Int64 { try decodeCurrent { try $0.pointee.decodeInt64(at: $1, pathDepth: $2, leafStep: .arrayIndex($3)) } }
-    mutating func decode(_ type: UInt.Type) throws -> UInt { try decodeCurrent { try $0.pointee.decodeUnsigned(UInt.self, at: $1, pathDepth: $2, leafStep: .arrayIndex($3)) } }
-    mutating func decode(_ type: UInt8.Type) throws -> UInt8 { try decodeCurrent { try $0.pointee.decodeUnsigned(UInt8.self, at: $1, pathDepth: $2, leafStep: .arrayIndex($3)) } }
-    mutating func decode(_ type: UInt16.Type) throws -> UInt16 { try decodeCurrent { try $0.pointee.decodeUnsigned(UInt16.self, at: $1, pathDepth: $2, leafStep: .arrayIndex($3)) } }
-    mutating func decode(_ type: UInt32.Type) throws -> UInt32 { try decodeCurrent { try $0.pointee.decodeUnsigned(UInt32.self, at: $1, pathDepth: $2, leafStep: .arrayIndex($3)) } }
-    mutating func decode(_ type: UInt64.Type) throws -> UInt64 { try decodeCurrent { try $0.pointee.decodeUInt64(at: $1, pathDepth: $2, leafStep: .arrayIndex($3)) } }
+    mutating func decode(_ type: Int.Type) throws -> Int { try decodeCurrent { try $0.pointee.decodeSigned(Int.self, at: $1, pathNode: $2, leafStep: .arrayIndex($3)) } }
+    mutating func decode(_ type: Int8.Type) throws -> Int8 { try decodeCurrent { try $0.pointee.decodeSigned(Int8.self, at: $1, pathNode: $2, leafStep: .arrayIndex($3)) } }
+    mutating func decode(_ type: Int16.Type) throws -> Int16 { try decodeCurrent { try $0.pointee.decodeSigned(Int16.self, at: $1, pathNode: $2, leafStep: .arrayIndex($3)) } }
+    mutating func decode(_ type: Int32.Type) throws -> Int32 { try decodeCurrent { try $0.pointee.decodeSigned(Int32.self, at: $1, pathNode: $2, leafStep: .arrayIndex($3)) } }
+    mutating func decode(_ type: Int64.Type) throws -> Int64 { try decodeCurrent { try $0.pointee.decodeInt64(at: $1, pathNode: $2, leafStep: .arrayIndex($3)) } }
+    mutating func decode(_ type: UInt.Type) throws -> UInt { try decodeCurrent { try $0.pointee.decodeUnsigned(UInt.self, at: $1, pathNode: $2, leafStep: .arrayIndex($3)) } }
+    mutating func decode(_ type: UInt8.Type) throws -> UInt8 { try decodeCurrent { try $0.pointee.decodeUnsigned(UInt8.self, at: $1, pathNode: $2, leafStep: .arrayIndex($3)) } }
+    mutating func decode(_ type: UInt16.Type) throws -> UInt16 { try decodeCurrent { try $0.pointee.decodeUnsigned(UInt16.self, at: $1, pathNode: $2, leafStep: .arrayIndex($3)) } }
+    mutating func decode(_ type: UInt32.Type) throws -> UInt32 { try decodeCurrent { try $0.pointee.decodeUnsigned(UInt32.self, at: $1, pathNode: $2, leafStep: .arrayIndex($3)) } }
+    mutating func decode(_ type: UInt64.Type) throws -> UInt64 { try decodeCurrent { try $0.pointee.decodeUInt64(at: $1, pathNode: $2, leafStep: .arrayIndex($3)) } }
     @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
-    mutating func decode(_ type: Int128.Type) throws -> Int128 { try decodeCurrent { try $0.pointee.decodeInt128(at: $1, pathDepth: $2, leafStep: .arrayIndex($3)) } }
+    mutating func decode(_ type: Int128.Type) throws -> Int128 { try decodeCurrent { try $0.pointee.decodeInt128(at: $1, pathNode: $2, leafStep: .arrayIndex($3)) } }
     @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
-    mutating func decode(_ type: UInt128.Type) throws -> UInt128 { try decodeCurrent { try $0.pointee.decodeUInt128(at: $1, pathDepth: $2, leafStep: .arrayIndex($3)) } }
+    mutating func decode(_ type: UInt128.Type) throws -> UInt128 { try decodeCurrent { try $0.pointee.decodeUInt128(at: $1, pathNode: $2, leafStep: .arrayIndex($3)) } }
 
     mutating func decode<T: Decodable>(_ type: T.Type) throws -> T {
         let idx = try peekValueIndex()
-        tape.pointee.setPathStep(at: depth, step: .arrayIndex(Int32(currentIndex)))
+        let savedNodes = tape.pointee.pathNodeCount
+        let childNode = tape.pointee.pushPathNode(parent: pathNode, step: .arrayIndex(currentIndex))
+        defer { tape.pointee.pathNodeCount = savedNodes }
         let decoder = PopTapeDecoder(
             tape: tape,
             index: idx,
             depth: depth &+ 1,
+            pathNode: childNode,
             dateStrategy: dateStrategy,
             dataStrategy: dataStrategy
         )
@@ -2325,11 +2389,12 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
         keyedBy type: NestedKey.Type
     ) throws -> KeyedDecodingContainer<NestedKey> {
         let idx = try peekValueIndex()
-        tape.pointee.setPathStep(at: depth, step: .arrayIndex(Int32(currentIndex)))
+        let childNode = tape.pointee.pushPathNode(parent: pathNode, step: .arrayIndex(currentIndex))
         let decoder = PopTapeDecoder(
             tape: tape,
             index: idx,
             depth: depth &+ 1,
+            pathNode: childNode,
             dateStrategy: dateStrategy,
             dataStrategy: dataStrategy
         )
@@ -2340,11 +2405,12 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
 
     mutating func nestedUnkeyedContainer() throws -> any UnkeyedDecodingContainer {
         let idx = try peekValueIndex()
-        tape.pointee.setPathStep(at: depth, step: .arrayIndex(Int32(currentIndex)))
+        let childNode = tape.pointee.pushPathNode(parent: pathNode, step: .arrayIndex(currentIndex))
         let decoder = PopTapeDecoder(
             tape: tape,
             index: idx,
             depth: depth &+ 1,
+            pathNode: childNode,
             dateStrategy: dateStrategy,
             dataStrategy: dataStrategy
         )
@@ -2355,12 +2421,13 @@ private struct PopTapeUnkeyedDecodingContainer: UnkeyedDecodingContainer {
 
     mutating func superDecoder() throws -> any Decoder {
         let idx = try peekValueIndex()
-        tape.pointee.setPathStep(at: depth, step: .arrayIndex(Int32(currentIndex)))
+        let childNode = tape.pointee.pushPathNode(parent: pathNode, step: .arrayIndex(currentIndex))
         advanceCursor(past: idx)
         return PopTapeDecoder(
             tape: tape,
             index: idx,
             depth: depth &+ 1,
+            pathNode: childNode,
             dateStrategy: dateStrategy,
             dataStrategy: dataStrategy
         )
@@ -2371,37 +2438,39 @@ private struct PopTapeSingleValueDecodingContainer: SingleValueDecodingContainer
     let tape: UnsafeMutablePointer<JSONTape>
     let index: Int
     let depth: Int
+    let pathNode: Int32
     let dateStrategy: PopJSONDecoder.DateDecodingStrategy
     let dataStrategy: PopJSONDecoder.DataDecodingStrategy
-    var codingPath: [any CodingKey] { tape.pointee.materializeCodingPath(depth: depth) }
+    var codingPath: [any CodingKey] { tape.pointee.materializeCodingPath(pathNode: pathNode) }
 
     func decodeNil() -> Bool { tape.pointee.entries[index].tag == .null }
 
-    func decode(_ type: Bool.Type) throws -> Bool { try tape.pointee.decodeBool(at: index, pathDepth: depth) }
-    func decode(_ type: String.Type) throws -> String { try tape.pointee.decodeString(at: index, pathDepth: depth) }
-    func decode(_ type: Double.Type) throws -> Double { try tape.pointee.decodeDouble(at: index, pathDepth: depth) }
-    func decode(_ type: Float.Type) throws -> Float { try tape.pointee.decodeFloat(at: index, pathDepth: depth) }
+    func decode(_ type: Bool.Type) throws -> Bool { try tape.pointee.decodeBool(at: index, pathNode: pathNode) }
+    func decode(_ type: String.Type) throws -> String { try tape.pointee.decodeString(at: index, pathNode: pathNode) }
+    func decode(_ type: Double.Type) throws -> Double { try tape.pointee.decodeDouble(at: index, pathNode: pathNode) }
+    func decode(_ type: Float.Type) throws -> Float { try tape.pointee.decodeFloat(at: index, pathNode: pathNode) }
 
-    func decode(_ type: Int.Type) throws -> Int { try tape.pointee.decodeSigned(Int.self, at: index, pathDepth: depth) }
-    func decode(_ type: Int8.Type) throws -> Int8 { try tape.pointee.decodeSigned(Int8.self, at: index, pathDepth: depth) }
-    func decode(_ type: Int16.Type) throws -> Int16 { try tape.pointee.decodeSigned(Int16.self, at: index, pathDepth: depth) }
-    func decode(_ type: Int32.Type) throws -> Int32 { try tape.pointee.decodeSigned(Int32.self, at: index, pathDepth: depth) }
-    func decode(_ type: Int64.Type) throws -> Int64 { try tape.pointee.decodeInt64(at: index, pathDepth: depth) }
-    func decode(_ type: UInt.Type) throws -> UInt { try tape.pointee.decodeUnsigned(UInt.self, at: index, pathDepth: depth) }
-    func decode(_ type: UInt8.Type) throws -> UInt8 { try tape.pointee.decodeUnsigned(UInt8.self, at: index, pathDepth: depth) }
-    func decode(_ type: UInt16.Type) throws -> UInt16 { try tape.pointee.decodeUnsigned(UInt16.self, at: index, pathDepth: depth) }
-    func decode(_ type: UInt32.Type) throws -> UInt32 { try tape.pointee.decodeUnsigned(UInt32.self, at: index, pathDepth: depth) }
-    func decode(_ type: UInt64.Type) throws -> UInt64 { try tape.pointee.decodeUInt64(at: index, pathDepth: depth) }
+    func decode(_ type: Int.Type) throws -> Int { try tape.pointee.decodeSigned(Int.self, at: index, pathNode: pathNode) }
+    func decode(_ type: Int8.Type) throws -> Int8 { try tape.pointee.decodeSigned(Int8.self, at: index, pathNode: pathNode) }
+    func decode(_ type: Int16.Type) throws -> Int16 { try tape.pointee.decodeSigned(Int16.self, at: index, pathNode: pathNode) }
+    func decode(_ type: Int32.Type) throws -> Int32 { try tape.pointee.decodeSigned(Int32.self, at: index, pathNode: pathNode) }
+    func decode(_ type: Int64.Type) throws -> Int64 { try tape.pointee.decodeInt64(at: index, pathNode: pathNode) }
+    func decode(_ type: UInt.Type) throws -> UInt { try tape.pointee.decodeUnsigned(UInt.self, at: index, pathNode: pathNode) }
+    func decode(_ type: UInt8.Type) throws -> UInt8 { try tape.pointee.decodeUnsigned(UInt8.self, at: index, pathNode: pathNode) }
+    func decode(_ type: UInt16.Type) throws -> UInt16 { try tape.pointee.decodeUnsigned(UInt16.self, at: index, pathNode: pathNode) }
+    func decode(_ type: UInt32.Type) throws -> UInt32 { try tape.pointee.decodeUnsigned(UInt32.self, at: index, pathNode: pathNode) }
+    func decode(_ type: UInt64.Type) throws -> UInt64 { try tape.pointee.decodeUInt64(at: index, pathNode: pathNode) }
     @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
-    func decode(_ type: Int128.Type) throws -> Int128 { try tape.pointee.decodeInt128(at: index, pathDepth: depth) }
+    func decode(_ type: Int128.Type) throws -> Int128 { try tape.pointee.decodeInt128(at: index, pathNode: pathNode) }
     @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
-    func decode(_ type: UInt128.Type) throws -> UInt128 { try tape.pointee.decodeUInt128(at: index, pathDepth: depth) }
+    func decode(_ type: UInt128.Type) throws -> UInt128 { try tape.pointee.decodeUInt128(at: index, pathNode: pathNode) }
 
     func decode<T: Decodable>(_ type: T.Type) throws -> T {
         let decoder = PopTapeDecoder(
             tape: tape,
             index: index,
             depth: depth,
+            pathNode: pathNode,
             dateStrategy: dateStrategy,
             dataStrategy: dataStrategy
         )
