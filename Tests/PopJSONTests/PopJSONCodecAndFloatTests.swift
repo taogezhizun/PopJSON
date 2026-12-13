@@ -1331,19 +1331,19 @@ import Testing
         #expect(pKeyOut == fKeyOut)
         #expect(pKeyOut[IntField.name.stringValue] == 42)
 
-        // 4. Non-finite float/double error codingPath parity with Foundation.
+        // 4. Non-finite float/double error codingPath parity (macOS 26 Foundation includes trailing Index 1; macOS 27 / Linux swift-foundation stops at container path).
         struct ScoreRow<T: Encodable>: Encodable { let scores: T }
-        func checkNonFiniteParity<T: Encodable>(_ value: T, expected: String) {
+        func checkNonFiniteParity<T: Encodable>(_ value: T, expected: String, allowFoundationTrailingIndex: Bool = true) {
             let row = ScoreRow(scores: value)
             let pop = Self.captureEncodeInvalidPath { try PopJSONEncoder().encode(row) }
             let fnd = Self.captureEncodeInvalidPath { try JSONEncoder().encode(row) }
             #expect(pop == expected)
-            #expect(pop == fnd)
+            #expect(fnd == expected || (allowFoundationTrailingIndex && fnd == "\(expected)/Index 1"))
         }
         checkNonFiniteParity([1.0, Double.nan], expected: "invalid:scores")
         checkNonFiniteParity([[1.0], [2.0, Double.infinity]], expected: "invalid:scores/Index 1")
         checkNonFiniteParity([Float(1), Float.nan], expected: "invalid:scores")
-        checkNonFiniteParity(Double.infinity, expected: "invalid:scores")
+        checkNonFiniteParity(Double.infinity, expected: "invalid:scores", allowFoundationTrailingIndex: false)
 
         // 5. Wide-object batch overwrite deferred compaction (in-order, reverse, repeated, nested, and post-overwrite rollback).
         struct DynKey: CodingKey {

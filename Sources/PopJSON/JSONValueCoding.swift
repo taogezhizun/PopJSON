@@ -423,6 +423,7 @@ private func decimalToFiniteDouble(_ decimal: Decimal) -> Double? {
     if decimal.isZero {
         return decimal.sign == .minus ? -0.0 : 0.0
     }
+    #if canImport(Darwin)
     let len = decimal._length
     if len <= 4 {
         let mTuple = decimal._mantissa
@@ -443,7 +444,15 @@ private func decimalToFiniteDouble(_ decimal: Decimal) -> Double? {
             return fast
         }
     }
-    guard let d = Double(decimal.description), d.isFinite else { return nil }
+    #endif
+    var desc = decimal.description
+    if let fast = desc.withUTF8({ utf8 -> Double? in
+        guard let base = utf8.baseAddress, utf8.count > 0 else { return nil }
+        return parseShortDecimalASCII(bytes: base, count: utf8.count)
+    }), fast.isFinite {
+        return fast
+    }
+    guard let d = Double(desc), d.isFinite else { return nil }
     return d
 }
 
