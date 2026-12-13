@@ -64,7 +64,13 @@ private final class JSONValueEncoding: Encoder {
         case let url as URL:
             return .string(url.absoluteString)
         case let decimal as Decimal:
-            return .number(NSDecimalNumber(decimal: decimal).doubleValue)
+            guard !decimal.isNaN else {
+                throw EncodingError.invalidValue(decimal, EncodingError.Context(
+                    codingPath: codingPath,
+                    debugDescription: "Unable to encode non-finite Decimal directly in JSON."
+                ))
+            }
+            return try checkedNumber(NSDecimalNumber(decimal: decimal).doubleValue, codingPath: codingPath)
         default:
             let encoder = JSONValueEncoding(codingPath: codingPath)
             try value.encode(to: encoder)
@@ -183,6 +189,10 @@ private struct JSONValueKeyedEncoding<Key: CodingKey>: KeyedEncodingContainerPro
     mutating func encode(_ value: UInt16, forKey key: Key) { set(number(value), key) }
     mutating func encode(_ value: UInt32, forKey key: Key) { set(number(value), key) }
     mutating func encode(_ value: UInt64, forKey key: Key) { set(number(value), key) }
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
+    mutating func encode(_ value: Int128, forKey key: Key) { set(number(value), key) }
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
+    mutating func encode(_ value: UInt128, forKey key: Key) { set(number(value), key) }
     mutating func encode<T: Encodable>(_ value: T, forKey key: Key) throws {
         set(try JSONValueEncoding.box(value, codingPath: codingPath + [key]), key)
     }
@@ -231,6 +241,10 @@ private struct JSONValueUnkeyedEncoding: UnkeyedEncodingContainer {
     mutating func encode(_ value: UInt16) { append(number(value)) }
     mutating func encode(_ value: UInt32) { append(number(value)) }
     mutating func encode(_ value: UInt64) { append(number(value)) }
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
+    mutating func encode(_ value: Int128) { append(number(value)) }
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
+    mutating func encode(_ value: UInt128) { append(number(value)) }
     mutating func encode<T: Encodable>(_ value: T) throws {
         append(try JSONValueEncoding.box(value, codingPath: nextPath))
     }
@@ -271,6 +285,10 @@ private struct JSONValueSingleEncoding: SingleValueEncodingContainer {
     mutating func encode(_ value: UInt16) { set(number(value)) }
     mutating func encode(_ value: UInt32) { set(number(value)) }
     mutating func encode(_ value: UInt64) { set(number(value)) }
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
+    mutating func encode(_ value: Int128) { set(number(value)) }
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
+    mutating func encode(_ value: UInt128) { set(number(value)) }
     mutating func encode<T: Encodable>(_ value: T) throws {
         set(try JSONValueEncoding.box(value, codingPath: codingPath))
     }
@@ -323,7 +341,13 @@ private struct JSONValueDecoding: Decoder {
     }
 
     static func mismatch(_ type: Any.Type, _ value: JSONValue, _ codingPath: [any CodingKey]) -> DecodingError {
-        DecodingError.typeMismatch(type, DecodingError.Context(
+        if case .null = value {
+            return DecodingError.valueNotFound(type, DecodingError.Context(
+                codingPath: codingPath,
+                debugDescription: "Expected \(type) value but found null instead."
+            ))
+        }
+        return DecodingError.typeMismatch(type, DecodingError.Context(
             codingPath: codingPath,
             debugDescription: "Expected to decode \(type) but found \(value) instead."
         ))
@@ -419,6 +443,10 @@ private struct JSONValueKeyedDecoding<Key: CodingKey>: KeyedDecodingContainerPro
     func decode(_ type: UInt16.Type, forKey key: Key) throws -> UInt16 { try decodeInteger(value(for: key), as: type, path(key)) }
     func decode(_ type: UInt32.Type, forKey key: Key) throws -> UInt32 { try decodeInteger(value(for: key), as: type, path(key)) }
     func decode(_ type: UInt64.Type, forKey key: Key) throws -> UInt64 { try decodeInteger(value(for: key), as: type, path(key)) }
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
+    func decode(_ type: Int128.Type, forKey key: Key) throws -> Int128 { try decodeInteger(value(for: key), as: type, path(key)) }
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
+    func decode(_ type: UInt128.Type, forKey key: Key) throws -> UInt128 { try decodeInteger(value(for: key), as: type, path(key)) }
     func decode<T: Decodable>(_ type: T.Type, forKey key: Key) throws -> T {
         try JSONValueDecoding.unbox(value(for: key), as: type, codingPath: path(key))
     }
@@ -500,6 +528,10 @@ private struct JSONValueUnkeyedDecoding: UnkeyedDecodingContainer {
     mutating func decode(_ type: UInt16.Type) throws -> UInt16 { try decodeCurrent(type) { try decodeInteger($0, as: type, $1) } }
     mutating func decode(_ type: UInt32.Type) throws -> UInt32 { try decodeCurrent(type) { try decodeInteger($0, as: type, $1) } }
     mutating func decode(_ type: UInt64.Type) throws -> UInt64 { try decodeCurrent(type) { try decodeInteger($0, as: type, $1) } }
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
+    mutating func decode(_ type: Int128.Type) throws -> Int128 { try decodeCurrent(type) { try decodeInteger($0, as: type, $1) } }
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
+    mutating func decode(_ type: UInt128.Type) throws -> UInt128 { try decodeCurrent(type) { try decodeInteger($0, as: type, $1) } }
     mutating func decode<T: Decodable>(_ type: T.Type) throws -> T {
         try decodeCurrent(type) { try JSONValueDecoding.unbox($0, as: type, codingPath: $1) }
     }
@@ -541,6 +573,10 @@ private struct JSONValueSingleDecoding: SingleValueDecodingContainer {
     func decode(_ type: UInt16.Type) throws -> UInt16 { try decodeInteger(value, as: type, codingPath) }
     func decode(_ type: UInt32.Type) throws -> UInt32 { try decodeInteger(value, as: type, codingPath) }
     func decode(_ type: UInt64.Type) throws -> UInt64 { try decodeInteger(value, as: type, codingPath) }
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
+    func decode(_ type: Int128.Type) throws -> Int128 { try decodeInteger(value, as: type, codingPath) }
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
+    func decode(_ type: UInt128.Type) throws -> UInt128 { try decodeInteger(value, as: type, codingPath) }
     func decode<T: Decodable>(_ type: T.Type) throws -> T {
         try JSONValueDecoding.unbox(value, as: type, codingPath: codingPath)
     }

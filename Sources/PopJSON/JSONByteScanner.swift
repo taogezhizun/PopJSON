@@ -445,6 +445,131 @@ enum JSONByteScanner {
         return (isNeg, mag)
     }
 
+    /// Parses a pre-validated RFC 8259 decimal token into an exact unsigned
+    /// 128-bit integer magnitude without routing through floating point.
+    /// Returns `nil` if the token has a non-zero fractional part or overflows `UInt128`.
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
+    @usableFromInline
+    @inline(never)
+    static func parseExactDecimalMagnitude128(
+        bytes: UnsafePointer<UInt8>,
+        start: Int,
+        end: Int
+    ) -> (isNegative: Bool, magnitude: UInt128)? {
+        var p = start
+        let isNeg: Bool
+        if p < end, bytes[p] == 0x2D {
+            isNeg = true
+            p &+= 1
+        } else {
+            isNeg = false
+        }
+
+        var sig: UInt128 = 0
+        var pendingZeros = 0
+        var trailingExp: Int64 = 0
+
+        while p < end {
+            let d = bytes[p] &- 0x30
+            if d > 9 { break }
+            if d == 0 {
+                if sig != 0 {
+                    if pendingZeros < 40 { pendingZeros &+= 1 }
+                    trailingExp &+= 1
+                }
+            } else if sig == 0 {
+                sig = UInt128(d)
+            } else {
+                if pendingZeros >= 40 { return nil }
+                while pendingZeros > 0 {
+                    let (m, ov) = sig.multipliedReportingOverflow(by: 10)
+                    if ov { return nil }
+                    sig = m
+                    pendingZeros &-= 1
+                }
+                let (m1, ov1) = sig.multipliedReportingOverflow(by: 10)
+                let (m2, ov2) = m1.addingReportingOverflow(UInt128(d))
+                if ov1 || ov2 { return nil }
+                sig = m2
+                trailingExp = 0
+            }
+            p &+= 1
+        }
+
+        if p < end, bytes[p] == 0x2E {
+            p &+= 1
+            var fracPos: Int64 = 0
+            while p < end {
+                let d = bytes[p] &- 0x30
+                if d > 9 { break }
+                fracPos &+= 1
+                if d == 0 {
+                    if sig != 0 && pendingZeros < 40 {
+                        pendingZeros &+= 1
+                    }
+                } else if sig == 0 {
+                    sig = UInt128(d)
+                    trailingExp = -fracPos
+                } else {
+                    if pendingZeros >= 40 { return nil }
+                    while pendingZeros > 0 {
+                        let (m, ov) = sig.multipliedReportingOverflow(by: 10)
+                        if ov { return nil }
+                        sig = m
+                        pendingZeros &-= 1
+                    }
+                    let (m1, ov1) = sig.multipliedReportingOverflow(by: 10)
+                    let (m2, ov2) = m1.addingReportingOverflow(UInt128(d))
+                    if ov1 || ov2 { return nil }
+                    sig = m2
+                    trailingExp = -fracPos
+                }
+                p &+= 1
+            }
+        }
+
+        if sig == 0 {
+            return (isNeg, 0)
+        }
+
+        var parsedExp: Int64 = 0
+        var expNeg = false
+        var expOverflowed = false
+        if p < end, bytes[p] == 0x65 || bytes[p] == 0x45 {
+            p &+= 1
+            if p < end {
+                if bytes[p] == 0x2D { expNeg = true; p &+= 1 }
+                else if bytes[p] == 0x2B { p &+= 1 }
+            }
+            while p < end {
+                let d = bytes[p] &- 0x30
+                if d > 9 { break }
+                if parsedExp < 10_000_000_000 {
+                    parsedExp = parsedExp &* 10 &+ Int64(d)
+                } else {
+                    expOverflowed = true
+                }
+                p &+= 1
+            }
+        }
+
+        if expOverflowed { return nil }
+        let finalExp = trailingExp &+ (expNeg ? -parsedExp : parsedExp)
+        guard finalExp >= 0 && finalExp <= 38 else {
+            return nil
+        }
+
+        var mag = sig
+        var remaining = finalExp
+        while remaining > 0 {
+            let (m, ov) = mag.multipliedReportingOverflow(by: 10)
+            if ov { return nil }
+            mag = m
+            remaining &-= 1
+        }
+        return (isNeg, mag)
+    }
+
     /// Computes an overflow-safe doubled capacity `>= minCapacity`.
     @inline(__always)
     static func grownCapacity(current: Int, minCapacity: Int, floor: Int = 512) -> Int {

@@ -221,6 +221,57 @@ struct RawJSONBuffer {
         }
     }
 
+    @usableFromInline
+    mutating func writePadded18Digits(_ value: UInt64) {
+        ensureCapacity(18)
+        let dst = buffer.advanced(by: count)
+        var v = value
+        Self.twoDigitTable.withUTF8Buffer { digits in
+            var pos = 18
+            while pos > 0 {
+                let rem = Int(v % 100) &* 2
+                v /= 100
+                pos &-= 2
+                dst[pos] = digits[rem]
+                dst[pos &+ 1] = digits[rem &+ 1]
+            }
+        }
+        count &+= 18
+    }
+
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
+    @usableFromInline
+    mutating func writeUInt128(_ value: UInt128) {
+        if value <= UInt128(UInt64.max) {
+            writeUInt64(UInt64(value))
+            return
+        }
+        let chunkBase: UInt128 = 1_000_000_000_000_000_000
+        let low = UInt64(value % chunkBase)
+        let rest = value / chunkBase
+        if rest < chunkBase {
+            writeUInt64(UInt64(rest))
+            writePadded18Digits(low)
+        } else {
+            let mid = UInt64(rest % chunkBase)
+            let high = UInt64(rest / chunkBase)
+            writeUInt64(high)
+            writePadded18Digits(mid)
+            writePadded18Digits(low)
+        }
+    }
+
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
+    @usableFromInline
+    mutating func writeInt128(_ value: Int128) {
+        if value < 0 {
+            writeByte(0x2D)
+            writeUInt128(value.magnitude)
+        } else {
+            writeUInt128(UInt128(value))
+        }
+    }
+
     // MARK: - Floating Point Formatting
 
     /// Writes a pre-validated finite `Double` using integer fast path or Ryu `d2s`.
@@ -604,6 +655,18 @@ public final class DirectJSONWriter {
     @inlinable @inline(__always)
     public func writeUInt64(_ value: UInt64) {
         raw.writeUInt64(value)
+    }
+
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
+    @inlinable
+    public func writeInt128(_ value: Int128) {
+        raw.writeInt128(value)
+    }
+
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
+    @inlinable
+    public func writeUInt128(_ value: UInt128) {
+        raw.writeUInt128(value)
     }
 
     @inlinable

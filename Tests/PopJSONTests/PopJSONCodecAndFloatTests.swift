@@ -1016,4 +1016,183 @@ import Testing
             #expect(try popDec.decode([String: JSONValue].self, from: d)["x"] == .number(1))
         }
     }
+
+    @Test("v1.1.4 review parity: decodeNil keyNotFound, unified dedup, DecodingError taxonomy, live codingPath, Decimal.nan, Int128/UInt128")
+    func review114ParityRegressions() throws {
+        // 1. decodeNil(forKey:) throws DecodingError.keyNotFound when key is absent (distinguishing keep vs clear vs set).
+        enum PatchKey: String, CodingKey { case title, id }
+        struct Patch: Decodable {
+            let action: String
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: PatchKey.self)
+                do {
+                    action = try c.decodeNil(forKey: .title) ? "clear" : "set"
+                } catch DecodingError.keyNotFound {
+                    action = "keep"
+                }
+            }
+        }
+        for raw in [#"{}"#, #"{"title":null}"#, #"{"title":"new"}"#] {
+            let d = Data(raw.utf8)
+            let expected = try JSONDecoder().decode(Patch.self, from: d).action
+            #expect(try PopJSONDecoder().decode(Patch.self, from: d).action == expected)
+            #expect(try JSONValueDecoder().decode(Patch.self, from: JSONValue.decode(from: d)).action == expected)
+        }
+
+        // 2. Standard DecodingError taxonomy (typeMismatch vs valueNotFound vs dataCorrupted) on both PopJSONDecoder and JSONValueDecoder.
+        struct FlexEvent: Decodable {
+            let value: String
+            init(from decoder: Decoder) throws {
+                let c = try decoder.container(keyedBy: PatchKey.self)
+                do { value = try String(c.decode(Int.self, forKey: .id)) }
+                catch DecodingError.typeMismatch { value = try c.decode(String.self, forKey: .id) }
+                catch DecodingError.valueNotFound { value = "none" }
+                catch DecodingError.dataCorrupted { value = "corrupted" }
+            }
+        }
+        for raw in [#"{"id":42}"#, #"{"id":"A27"}"#, #"{"id":null}"#] {
+            let d = Data(raw.utf8)
+            let expected = try JSONDecoder().decode(FlexEvent.self, from: d).value
+            #expect(try PopJSONDecoder().decode(FlexEvent.self, from: d).value == expected)
+            #expect(try JSONValueDecoder().decode(FlexEvent.self, from: JSONValue.decode(from: d)).value == expected)
+        }
+        struct IntBox: Decodable { let id: Int }
+        for badNum in [#"{"id":1.5}"#, #"{"id":999999999999999999999999}"#] {
+            let d = Data(badNum.utf8)
+            for decodeFn in [{ try PopJSONDecoder().decode(IntBox.self, from: d) }, { try JSONDecoder().decode(IntBox.self, from: d) }] {
+                var gotDataCorrupted = false
+                do { _ = try decodeFn() }
+                catch DecodingError.dataCorrupted { gotDataCorrupted = true }
+                catch {}
+                #expect(gotDataCorrupted)
+            }
+        }
+
+        // 3. Unified duplicate key overwrite in both single-container and reopened-container encodes (including wide objects > 16 keys).
+        struct DynamicKey: CodingKey {
+            let stringValue: String
+            var intValue: Int? { nil }
+            init(stringValue: String) { self.stringValue = stringValue }
+            init?(intValue: Int) { nil }
+        }
+        struct WriteTwice: Encodable {
+            let reopen: Bool
+            let wide: Bool
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.container(keyedBy: DynamicKey.self)
+                if wide {
+                    for i in 0..<40 {
+                        try c.encode(i, forKey: DynamicKey(stringValue: "k_\(i)"))
+                    }
+                }
+                try c.encode("old", forKey: DynamicKey(stringValue: "title"))
+                if reopen {
+                    c = encoder.container(keyedBy: DynamicKey.self)
+                }
+                try c.encode("new", forKey: DynamicKey(stringValue: "title"))
+                if wide {
+                    // Also overwrite first key, middle key, and last key in hash-table mode.
+                    try c.encode(1000, forKey: DynamicKey(stringValue: "k_0"))
+                    try c.encode(1020, forKey: DynamicKey(stringValue: "k_20"))
+                    try c.encode(1039, forKey: DynamicKey(stringValue: "k_39"))
+                }
+            }
+        }
+        for reopen in [false, true] {
+            for wide in [false, true] {
+                let model = WriteTwice(reopen: reopen, wide: wide)
+                let ref = try JSONEncoder().encode(model)
+                let out = try PopJSONEncoder().encode(model)
+                #expect(try PopJSONDecoder().decode([String: JSONValue].self, from: out) == JSONDecoder().decode([String: JSONValue].self, from: ref))
+            }
+        }
+
+        // 4. Live codingPath during normal decoding & encoding across nested dictionaries, arrays, and escaped keys.
+        struct AttachedPath: Codable, Equatable {
+            let joined: String
+            init(joined: String) { self.joined = joined }
+            init(from decoder: Decoder) throws {
+                joined = decoder.codingPath.map(\.stringValue).joined(separator: "/")
+            }
+            func encode(to encoder: Encoder) throws {
+                var c = encoder.singleValueContainer()
+                try c.encode(encoder.codingPath.map(\.stringValue).joined(separator: "/"))
+            }
+        }
+        let pathInput = Data(#"{"alice":[{},{"nested":"x"}],"b\"ob":[{}]}"#.utf8)
+        struct NestedPathDoc: Codable, Equatable {
+            let alice: [AttachedPath]
+            let quoted: [AttachedPath]
+            enum CodingKeys: String, CodingKey {
+                case alice
+                case quoted = "b\"ob"
+            }
+        }
+        let fDoc = try JSONDecoder().decode(NestedPathDoc.self, from: pathInput)
+        let pDoc = try PopJSONDecoder().decode(NestedPathDoc.self, from: pathInput)
+        #expect(pDoc == fDoc)
+        #expect(pDoc.alice == [AttachedPath(joined: "alice/Index 0"), AttachedPath(joined: "alice/Index 1")])
+        #expect(pDoc.quoted == [AttachedPath(joined: "b\"ob/Index 0")])
+        let fEnc = try JSONDecoder().decode([String: [String]].self, from: JSONEncoder().encode(fDoc))
+        let pEnc = try JSONDecoder().decode([String: [String]].self, from: PopJSONEncoder().encode(pDoc))
+        #expect(pEnc == fEnc)
+
+        let dictInput = Data(#"{"alice":{},"bob":{}}"#.utf8)
+        let fMap = try JSONDecoder().decode([String: AttachedPath].self, from: dictInput)
+        let pMap = try PopJSONDecoder().decode([String: AttachedPath].self, from: dictInput)
+        #expect(pMap == fMap)
+        let fMapEnc = try JSONDecoder().decode([String: String].self, from: JSONEncoder().encode(fMap))
+        let pMapEnc = try JSONDecoder().decode([String: String].self, from: PopJSONEncoder().encode(pMap))
+        #expect(pMapEnc == fMapEnc)
+
+        // 5. JSONValueEncoder rejects Decimal.nan just like PopJSONEncoder.
+        struct Quote: Codable { let price: Decimal }
+        #expect(throws: EncodingError.self) { _ = try PopJSONEncoder().encode(Quote(price: .nan)) }
+        #expect(throws: EncodingError.self) { _ = try JSONValueEncoder().encode(Quote(price: .nan)) }
+
+        // 6. Full Int128 / UInt128 round-trip parity (keyed, unkeyed, single-value, boundaries, scientific notation, overflow rejection).
+        if #available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *) {
+            struct WideInts: Codable, Equatable {
+                let sMin: Int128
+                let sMax: Int128
+                let sSmall: Int128
+                let uZero: UInt128
+                let uSmall: UInt128
+                let uMax: UInt128
+                let arr: [Int128]
+                let opt: UInt128?
+            }
+            let sample = WideInts(
+                sMin: Int128.min,
+                sMax: Int128.max,
+                sSmall: -42,
+                uZero: 0,
+                uSmall: 42,
+                uMax: UInt128.max,
+                arr: [Int128.min, 0, 1, Int128.max],
+                opt: UInt128.max
+            )
+            let popBytes = try PopJSONEncoder().encode(sample)
+            let fndBytes = try JSONEncoder().encode(sample)
+            #expect(try PopJSONDecoder().decode(WideInts.self, from: popBytes) == sample)
+            #expect(try PopJSONDecoder().decode(WideInts.self, from: fndBytes) == sample)
+            #expect(try JSONDecoder().decode(WideInts.self, from: popBytes) == sample)
+
+            // Exact exponent form and overflow rejection for 128-bit integers.
+            #expect(try PopJSONDecoder().decode(UInt128.self, from: Data("1e30".utf8)) == UInt128(1_000_000_000_000_000) * UInt128(1_000_000_000_000_000))
+            #expect(try PopJSONDecoder().decode(Int128.self, from: Data("-0.0e5".utf8)) == 0)
+            #expect(throws: DecodingError.self) {
+                _ = try PopJSONDecoder().decode(UInt128.self, from: Data("340282366920938463463374607431768211456".utf8))
+            }
+            #expect(throws: DecodingError.self) {
+                _ = try PopJSONDecoder().decode(Int128.self, from: Data("-170141183460469231731687303715884105729".utf8))
+            }
+            #expect(throws: DecodingError.self) {
+                _ = try PopJSONDecoder().decode(UInt128.self, from: Data("-1".utf8))
+            }
+            #expect(throws: DecodingError.self) {
+                _ = try PopJSONDecoder().decode(Int128.self, from: Data("1.5".utf8))
+            }
+        }
+    }
 }
