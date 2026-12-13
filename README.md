@@ -245,7 +245,7 @@ Add `PopJSON` to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/tutu-studio/PopJSON.git", from: "1.1.1"),
+    .package(url: "https://github.com/tutu-studio/PopJSON.git", from: "1.1.2"),
 ]
 ```
 
@@ -328,9 +328,9 @@ PopJSON currently focuses on strict RFC 8259 JSON and high-throughput default `C
 - `nonConformingFloatDecodingStrategy` / `nonConformingFloatEncodingStrategy`
 - `.formatted(DateFormatter)` and `.custom` strategies for `Date` / `Data`, and `userInfo` propagation
 - Full nested `codingPath` reconstruction on thrown errors and JSON5 extensions
-- Non-LIFO interleaved multi-container writes in custom `Encodable.encode(to:)` implementations
+- Non-LIFO interleaved multi-container writes in custom `Encodable.encode(to:)` implementations (throws `EncodingError` rather than emitting invalid JSON; sequential same-type containers on the same `Encoder` are merged like `Foundation.JSONEncoder`)
 - `JSONSerialization`-style Objective-C `Any`/`NSNumber` bridging
-- **Duplicate object keys**: Per RFC 8259 §4, object member names should be unique; on duplicate keys (`{"a":1,"a":2}`), keyed `Codable` structs match the first occurrence (`1`, like `Foundation.JSONDecoder`), while `Dictionary` and `JSONValue` retain the last occurrence (`2`, like `JSONSerialization`).
+- **Duplicate object keys**: Per RFC 8259 §4, object member names should be unique; on duplicate keys (`{"a":1,"a":2}`), `PopJSONDecoder` deterministically resolves the first occurrence across structs, `Dictionary`, and repeated keyed reads (matching `Foundation.JSONDecoder`), while `JSONValue.decode` retains the last occurrence (matching `Foundation.JSONSerialization`).
 - **Object key matching**: Keys are matched by exact UTF-8 bytes (matching RFC 8259 §8.3, `swift-yyjson`, and `serde_json`), rather than Swift `String` Unicode canonical equivalence (NFC vs NFD).
 
 ---
