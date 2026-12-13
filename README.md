@@ -1,7 +1,7 @@
 # PopJSON
 
 [![CI](https://github.com/tutu-studio/PopJSON/actions/workflows/ci.yml/badge.svg)](https://github.com/tualatrix/PopJSON/actions/workflows/ci.yml)
-[![Swift 6.4](https://img.shields.io/badge/Swift-6.4-0071E3.svg)](https://swift.org)
+[![Swift 6.3+](https://img.shields.io/badge/Swift-6.3%2B-0071E3.svg)](https://swift.org)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%2015%20%7C%20iOS%2018%20%7C%20watchOS%2011%20%7C%20tvOS%2018%20%7C%20visionOS%202%20%7C%20Linux-6E6E73.svg)](#why-popjson)
 [![License: MIT](https://img.shields.io/badge/License-MIT-6E6E73.svg)](LICENSE)
 
@@ -14,7 +14,7 @@ PopJSON is designed from the ground up for Swift value types and Swift's ABI. Wi
 ## Why PopJSON?
 
 - **Pure Swift, zero external dependencies**: No C libraries, no unsafe C-interop build/audit surface, zero transitive dependencies in consumers' `Package.resolved`.
-- **Portable**: Supports macOS 15+, iOS 18+, tvOS 18+, watchOS 11+ (including `arm64_32`), visionOS 2+, and Linux (`swift-tools-version: 6.4`).
+- **Portable**: Supports macOS 15+, iOS 18+, tvOS 18+, watchOS 11+ (including `arm64_32`), visionOS 2+, and Linux (`swift-tools-version: 6.3`).
 - **Three progressive API tiers** — pay only for the abstraction you need:
   1. **Standard `Codable`**: `PopJSONDecoder` & `PopJSONEncoder` for drop-in use with existing `Codable` models (**527–670 MB/s**).
   2. **Schemaless AST & JSONL**: `JSONValue`, `DirectJSONTree`, `DirectJSONLines`, plus in-memory `JSONValueEncoder` / `JSONValueDecoder` (**438–717 MB/s**).
@@ -197,7 +197,7 @@ Add `PopJSON` to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/tutu-studio/PopJSON.git", exact: "0.1.1"),
+    .package(url: "https://github.com/tutu-studio/PopJSON.git", from: "1.0.0"),
 ]
 ```
 
