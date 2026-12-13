@@ -246,6 +246,205 @@ enum JSONByteScanner {
         return value
     }
 
+    @usableFromInline
+    static func floatPowerOf10(_ exp: Int) -> Float {
+        switch exp {
+        case 0: return 1e0
+        case 1: return 1e1
+        case 2: return 1e2
+        case 3: return 1e3
+        case 4: return 1e4
+        case 5: return 1e5
+        case 6: return 1e6
+        case 7: return 1e7
+        case 8: return 1e8
+        case 9: return 1e9
+        case 10: return 1e10
+        default: return 1e0
+        }
+    }
+
+    /// Finalizes a scanned decimal number into an exact single-rounding IEEE-754
+    /// `Float` using the exact power-of-10 fast path (`5^10 < 2^24`), Eisel-Lemire
+    /// binary32, or exact `Float(String)` fallback (rejecting non-finite overflow).
+    @inlinable
+    @inline(__always)
+    static func finalizeFloat(
+        bytes: UnsafePointer<UInt8>,
+        start: Int,
+        end: Int,
+        mantissa: UInt64,
+        sigDigits: Int,
+        exp10: Int,
+        isNegative: Bool,
+        truncated: Bool,
+        expOverflowed: Bool
+    ) throws -> Float {
+        if !expOverflowed {
+            if !truncated && sigDigits <= 7 && exp10 >= -10 && exp10 <= 10 {
+                let value = exp10 >= 0
+                    ? Float(mantissa) * floatPowerOf10(exp10)
+                    : Float(mantissa) / floatPowerOf10(-exp10)
+                return isNegative ? -value : value
+            }
+            if let fast = EiselLemire.parseFloat(
+                mantissa: mantissa,
+                exp10: exp10,
+                isNegative: isNegative,
+                truncated: truncated
+            ) {
+                return fast
+            }
+        }
+        return try parseExactFloatFallback(bytes: bytes, start: start, end: end)
+    }
+
+    @usableFromInline
+    @inline(never)
+    static func parseExactFloatFallback(
+        bytes: UnsafePointer<UInt8>,
+        start: Int,
+        end: Int
+    ) throws -> Float {
+        let text = String(
+            decoding: UnsafeBufferPointer(start: bytes.advanced(by: start), count: end &- start),
+            as: UTF8.self
+        )
+        guard let value = Float(text), value.isFinite else {
+            throw DirectJSONError.typeMismatch(expected: "Float")
+        }
+        return value
+    }
+
+    /// Parses a pre-validated RFC 8259 decimal token (including fractional and
+    /// exponent forms like `9007199254740993.0` or `90071992547409930e-1`) into an
+    /// exact unsigned 64-bit integer magnitude without routing through `Double`.
+    /// Returns `nil` if the token has a non-zero fractional part or overflows `UInt64`.
+    @usableFromInline
+    @inline(never)
+    static func parseExactDecimalMagnitude(
+        bytes: UnsafePointer<UInt8>,
+        start: Int,
+        end: Int
+    ) -> (isNegative: Bool, magnitude: UInt64)? {
+        var p = start
+        let isNeg: Bool
+        if p < end, bytes[p] == 0x2D {
+            isNeg = true
+            p &+= 1
+        } else {
+            isNeg = false
+        }
+
+        var sig: UInt64 = 0
+        var pendingZeros = 0
+        var trailingExp: Int64 = 0
+
+        // Integer digits.
+        while p < end {
+            let d = bytes[p] &- 0x30
+            if d > 9 { break }
+            if d == 0 {
+                if sig != 0 {
+                    if pendingZeros < 20 { pendingZeros &+= 1 }
+                    trailingExp &+= 1
+                }
+            } else if sig == 0 {
+                sig = UInt64(d)
+            } else {
+                if pendingZeros >= 20 { return nil }
+                while pendingZeros > 0 {
+                    let (m, ov) = sig.multipliedReportingOverflow(by: 10)
+                    if ov { return nil }
+                    sig = m
+                    pendingZeros &-= 1
+                }
+                let (m1, ov1) = sig.multipliedReportingOverflow(by: 10)
+                let (m2, ov2) = m1.addingReportingOverflow(UInt64(d))
+                if ov1 || ov2 { return nil }
+                sig = m2
+                trailingExp = 0
+            }
+            p &+= 1
+        }
+
+        // Fractional digits.
+        if p < end, bytes[p] == 0x2E {
+            p &+= 1
+            var fracPos: Int64 = 0
+            while p < end {
+                let d = bytes[p] &- 0x30
+                if d > 9 { break }
+                fracPos &+= 1
+                if d == 0 {
+                    if sig != 0 && pendingZeros < 20 {
+                        pendingZeros &+= 1
+                    }
+                } else if sig == 0 {
+                    sig = UInt64(d)
+                    trailingExp = -fracPos
+                } else {
+                    if pendingZeros >= 20 { return nil }
+                    while pendingZeros > 0 {
+                        let (m, ov) = sig.multipliedReportingOverflow(by: 10)
+                        if ov { return nil }
+                        sig = m
+                        pendingZeros &-= 1
+                    }
+                    let (m1, ov1) = sig.multipliedReportingOverflow(by: 10)
+                    let (m2, ov2) = m1.addingReportingOverflow(UInt64(d))
+                    if ov1 || ov2 { return nil }
+                    sig = m2
+                    trailingExp = -fracPos
+                }
+                p &+= 1
+            }
+        }
+
+        // Any signed or unsigned representation of zero is an exact integer regardless of exponent.
+        if sig == 0 {
+            return (isNeg, 0)
+        }
+
+        // Exponent digits.
+        var parsedExp: Int64 = 0
+        var expNeg = false
+        var expOverflowed = false
+        if p < end, bytes[p] == 0x65 || bytes[p] == 0x45 {
+            p &+= 1
+            if p < end {
+                if bytes[p] == 0x2D { expNeg = true; p &+= 1 }
+                else if bytes[p] == 0x2B { p &+= 1 }
+            }
+            while p < end {
+                let d = bytes[p] &- 0x30
+                if d > 9 { break }
+                if parsedExp < 10_000_000_000 {
+                    parsedExp = parsedExp &* 10 &+ Int64(d)
+                } else {
+                    expOverflowed = true
+                }
+                p &+= 1
+            }
+        }
+
+        if expOverflowed { return nil }
+        let finalExp = trailingExp &+ (expNeg ? -parsedExp : parsedExp)
+        guard finalExp >= 0 && finalExp <= 19 else {
+            return nil
+        }
+
+        var mag = sig
+        var remaining = finalExp
+        while remaining > 0 {
+            let (m, ov) = mag.multipliedReportingOverflow(by: 10)
+            if ov { return nil }
+            mag = m
+            remaining &-= 1
+        }
+        return (isNeg, mag)
+    }
+
     /// Computes an overflow-safe doubled capacity `>= minCapacity`.
     @inline(__always)
     static func grownCapacity(current: Int, minCapacity: Int, floor: Int = 512) -> Int {

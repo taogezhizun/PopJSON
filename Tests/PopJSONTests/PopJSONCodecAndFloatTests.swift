@@ -539,4 +539,123 @@ import Testing
         #expect(try deferredFoundDec.decode(StrategyPayload.self, from: dpData) == samplePayload)
         #expect(try deferredPopDec.decode(StrategyPayload.self, from: dfData) == samplePayload)
     }
+
+    @Test func exactLargeIntegerDecimalsSingleRoundingFloatsAndNegativeZeroTree() throws {
+        let dec = PopJSONDecoder()
+
+        // 1. Exact large Int64 / UInt64 in fractional and scientific notation (no Double rounding).
+        struct SignedRow: Decodable { let id: Int64 }
+        struct UnsignedRow: Decodable { let id: UInt64 }
+
+        let validInt64Cases: [(String, Int64)] = [
+            ("9007199254740993", 9_007_199_254_740_993),
+            ("9007199254740993.0", 9_007_199_254_740_993),
+            ("9007199254740993.00000000000000000000000", 9_007_199_254_740_993),
+            ("9007199254740993e0", 9_007_199_254_740_993),
+            ("90071992547409930e-1", 9_007_199_254_740_993),
+            ("90071992547409930000000000000000000000e-22", 9_007_199_254_740_993),
+            ("9007199254740995.0", 9_007_199_254_740_995),
+            ("-9223372036854775808.0", Int64.min),
+            ("-9223372036854775808e0", Int64.min),
+            ("9223372036854775807.0", Int64.max),
+            ("92233720368547758070e-1", Int64.max),
+            ("1.5e1", 15),
+            ("100.0e-2", 1),
+            ("100.01e2", 10_001),
+            ("0.0000000000000000000000000001e28", 1),
+            ("1" + String(repeating: "0", count: 30) + ".0e-30", 1),
+            ("0.0", 0),
+            ("-0.0", 0),
+            ("-0.000e999999999999999999", 0),
+            ("1e18", 1_000_000_000_000_000_000),
+        ]
+        for (literal, expected) in validInt64Cases {
+            #expect(try dec.decode(Int64.self, from: Data(literal.utf8)) == expected)
+            #expect(try dec.decode(SignedRow.self, from: Data(#"{"id":\#(literal)}"#.utf8)).id == expected)
+        }
+
+        let invalidInt64Cases = [
+            "-9223372036854775809.0",
+            "9223372036854775808.0",
+            "9007199254740993.1",
+            "9007199254740993.0000000000000000000001",
+            "1.5",
+            "1e-1",
+            "1e19",
+            "1e999999999999999999",
+            "100.0000000000000000000000000001e28",
+        ]
+        for literal in invalidInt64Cases {
+            #expect(throws: Error.self) { _ = try dec.decode(Int64.self, from: Data(literal.utf8)) }
+            #expect(throws: Error.self) { _ = try dec.decode(SignedRow.self, from: Data(#"{"id":\#(literal)}"#.utf8)) }
+        }
+
+        let validUInt64Cases: [(String, UInt64)] = [
+            ("9223372036854775807.0", 9_223_372_036_854_775_807),
+            ("18446744073709551615.0", UInt64.max),
+            ("184467440737095516150e-1", UInt64.max),
+            ("100000000000000000000.0e-1", 10_000_000_000_000_000_000),
+            ("1e19", 10_000_000_000_000_000_000),
+            ("-0.0", 0),
+            ("-0e0", 0),
+        ]
+        for (literal, expected) in validUInt64Cases {
+            #expect(try dec.decode(UInt64.self, from: Data(literal.utf8)) == expected)
+            #expect(try dec.decode(UnsignedRow.self, from: Data(#"{"id":\#(literal)}"#.utf8)).id == expected)
+        }
+
+        for literal in ["18446744073709551616.0", "-1.0", "1e20", "1.5"] {
+            #expect(throws: Error.self) { _ = try dec.decode(UInt64.self, from: Data(literal.utf8)) }
+        }
+
+        // 2. Single-rounding Float decoding (zero double-rounding on hard binary32 boundaries).
+        let hardFloatCases: [(String, UInt32)] = [
+            ("1.0000000596046448", 0x3F80_0001),
+            ("7.0064923216240854e-46", 0x0000_0001),
+            ("-7.0064923216240854e-46", 0x8000_0001),
+            ("2.1665680640000002384185791015625e9", 0x4F01_2335),
+            ("8.589934335999999523162841796875e+09", 0x4FFF_FFFF),
+            ("1.1754947011469036e-38", 0x0080_0003),
+            ("0.00036393293703440577", 0x39BE_CE41),
+            ("0.0015924838953651488", 0x3AD0_BAE5),
+            ("0.004221370676532388", 0x3B8A_536D),
+            ("0.012114629615098238", 0x3C46_7C71),
+            ("0.09289376810193062", 0x3DBE_3F17),
+            ("0.21791061013936996", 0x3E5F_23F5),
+            ("0.30531780421733856", 0x3E9C_529D),
+            ("1.1877630352973938", 0x3F98_089F),
+            ("7.5464513301849365", 0x40F1_7C87),
+            ("-0.0", Float(-0.0).bitPattern),
+            ("-0", Float(-0.0).bitPattern),
+            ("1e-999999999999", Float(0.0).bitPattern),
+            ("-1e-999999999999", Float(-0.0).bitPattern),
+        ]
+        for (literal, expectedBits) in hardFloatCases {
+            let decoded = try dec.decode(Float.self, from: Data(literal.utf8))
+            let expected = Float(bitPattern: expectedBits)
+            #expect(decoded.bitPattern == expectedBits, "Float \(literal): got \(decoded) (\(String(decoded.bitPattern, radix: 16))), expected \(expected) (\(String(expectedBits, radix: 16)))")
+            let arrDecoded = try dec.decode([Float].self, from: Data("[\(literal)]".utf8))
+            #expect(arrDecoded[0].bitPattern == expectedBits)
+        }
+
+        // 3. JSONValue dynamic tree preserves -0.0 sign bit through encode -> decode round-trip.
+        let negZeroValue = JSONValue.number(-0.0)
+        let encodedNegZero = try PopJSONEncoder().encode(negZeroValue)
+        #expect(String(decoding: encodedNegZero, as: UTF8.self) == "-0")
+        let decodedDirect = try JSONValue.decode(from: encodedNegZero)
+        guard case .number(let n1) = decodedDirect else {
+            Issue.record("Expected number for decoded -0")
+            return
+        }
+        #expect(n1.bitPattern == (-0.0).bitPattern)
+
+        let encodedViaWriter = try negZeroValue.encodeDirect()
+        #expect(String(decoding: encodedViaWriter, as: UTF8.self) == "-0")
+        let decodedViaPop = try dec.decode(JSONValue.self, from: encodedViaWriter)
+        guard case .number(let n2) = decodedViaPop else {
+            Issue.record("Expected number for PopJSONDecoder -0")
+            return
+        }
+        #expect(n2.bitPattern == (-0.0).bitPattern)
+    }
 }

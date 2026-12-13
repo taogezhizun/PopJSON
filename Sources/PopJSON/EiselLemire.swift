@@ -107,6 +107,97 @@ enum EiselLemire {
         return Double(bitPattern: bits)
     }
 
+    /// Computes exact single-rounding IEEE-754 `Float` for
+    /// `(-1)^isNegative * mantissa * 10^exp10` using the shared 128-bit power-of-5
+    /// table, avoiding decimal -> Double -> Float double rounding.
+    /// Returns `nil` for subnormals, overflows, or rare rounding boundaries so the
+    /// caller can delegate to the exact `Float` fallback.
+    @inlinable
+    @inline(__always)
+    static func parseFloat(
+        mantissa: UInt64,
+        exp10: Int,
+        isNegative: Bool,
+        truncated: Bool = false
+    ) -> Float? {
+        if mantissa == 0 {
+            return isNegative ? -0.0 : 0.0
+        }
+        if exp10 < -65 {
+            // Even for max 19-digit mantissa (< 10^19), value < 10^-47 < half min Float subnormal.
+            return isNegative ? -0.0 : 0.0
+        }
+        if exp10 > 38 {
+            return nil
+        }
+
+        let lz = mantissa.leadingZeroBitCount
+        let w = mantissa &<< lz
+        let index = exp10 &- minExponent
+        let b = (152_170 &* exp10) >> 16
+
+        let hi = pow5Hi.withUnsafeBufferPointer { $0.baseAddress![index] }
+        let first = w.multipliedFullWidth(by: hi)
+        var highSum = first.high
+        var upperbit = Int(highSum >> 63)
+        var shift = upperbit &+ 38
+        var remMask = (UInt64(1) &<< shift) &- 1
+        var rem = highSum & remMask
+
+        let sig: UInt64
+        var biasedExp: Int
+
+        if truncated {
+            guard rem >= 1 && rem <= remMask &- 18 else {
+                return nil
+            }
+            let m25 = highSum &>> shift
+            sig = (m25 &>> 1) &+ (m25 & 1)
+            biasedExp = b &+ exp10 &- lz &+ upperbit &+ 190
+        } else if rem != remMask && rem != 0 {
+            let m25 = highSum &>> shift
+            sig = (m25 &>> 1) &+ (m25 & 1)
+            biasedExp = b &+ exp10 &- lz &+ upperbit &+ 190
+        } else {
+            let lo = pow5Lo.withUnsafeBufferPointer { $0.baseAddress![index] }
+            let second = w.multipliedFullWidth(by: lo)
+            let (lowSum, carry) = first.low.addingReportingOverflow(second.high)
+            highSum = first.high &+ (carry ? 1 : 0)
+            upperbit = Int(highSum >> 63)
+            shift = upperbit &+ 38
+            remMask = (UInt64(1) &<< shift) &- 1
+            rem = highSum & remMask
+            let m25 = highSum &>> shift
+            biasedExp = b &+ exp10 &- lz &+ upperbit &+ 190
+
+            let exactPow5 = exp10 >= 0 && exp10 <= 55
+            if !exactPow5 && rem == remMask && lowSum == UInt64.max {
+                return nil
+            }
+            if (m25 & 1) == 0 {
+                sig = m25 &>> 1
+            } else if exactPow5 && rem == 0 && lowSum == 0 && second.low == 0 {
+                sig = (m25 &>> 1) &+ ((m25 &>> 1) & 1)
+            } else {
+                sig = (m25 &>> 1) &+ 1
+            }
+        }
+
+        var finalSig = sig
+        if finalSig == (UInt64(1) &<< 24) {
+            finalSig &>>= 1
+            biasedExp &+= 1
+        }
+
+        guard biasedExp > 0 && biasedExp < 255 else {
+            return nil
+        }
+
+        let signBit: UInt32 = isNegative ? (UInt32(1) &<< 31) : 0
+        let bits = signBit | (UInt32(biasedExp) &<< 23) | (UInt32(finalSig) & 0x007F_FFFF)
+        return Float(bitPattern: bits)
+    }
+
     // Split high/low 64-bit halves of floor(5^q * 2^(127 - floor(q * log2(5))))
     // for q in -342...308 so the 99.6% fast path touches only the 5.2 KiB high table.
     @usableFromInline

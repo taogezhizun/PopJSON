@@ -1311,7 +1311,7 @@ public struct DirectJSONParser {
             if !intOverflowed {
                 if isNegative {
                     if mantissa == 0 {
-                        return tree.directJSONInteger(0)
+                        return tree.directJSONDouble(-0.0)
                     }
                     if mantissa <= UInt64(Int64.max) {
                         return tree.directJSONInteger(-Int64(mantissa))

@@ -375,17 +375,32 @@ private struct JSONTape {
     }
 
     @inline(__always)
+    private static func finishInt64(isNeg: Bool, mag: UInt64) throws -> Int64 {
+        if isNeg {
+            if mag == 0 { return 0 }
+            if mag <= UInt64(Int64.max) { return -Int64(mag) }
+            if mag == UInt64(Int64.max) &+ 1 { return Int64.min }
+            throw DirectJSONError.typeMismatch(expected: "Int64")
+        }
+        guard mag <= UInt64(Int64.max) else {
+            throw DirectJSONError.typeMismatch(expected: "Int64")
+        }
+        return Int64(mag)
+    }
+
+    @inline(__always)
     func decodeInt64(at index: Int) throws -> Int64 {
         let entry = entries[index]
         guard entry.tag == .number else {
             throw DirectJSONError.typeMismatch(expected: "Int64")
         }
         if entry.flags != 0 {
-            let d = try decodeDouble(at: index)
-            guard let exact = Int64(exactly: d) else {
+            let start = Int(entry.a)
+            let end = start &+ Int(entry.b)
+            guard let (isNeg, mag) = JSONByteScanner.parseExactDecimalMagnitude(bytes: base, start: start, end: end) else {
                 throw DirectJSONError.typeMismatch(expected: "Int64")
             }
-            return exact
+            return try Self.finishInt64(isNeg: isNeg, mag: mag)
         }
         var p = Int(entry.a)
         let end = p &+ Int(entry.b)
@@ -407,16 +422,7 @@ private struct JSONTape {
             digits &+= 1
             p &+= 1
         }
-        if isNeg {
-            if mag == 0 { return 0 }
-            if mag <= UInt64(Int64.max) { return -Int64(mag) }
-            if mag == UInt64(Int64.max) &+ 1 { return Int64.min }
-            throw DirectJSONError.typeMismatch(expected: "Int64")
-        }
-        guard mag <= UInt64(Int64.max) else {
-            throw DirectJSONError.typeMismatch(expected: "Int64")
-        }
-        return Int64(mag)
+        return try Self.finishInt64(isNeg: isNeg, mag: mag)
     }
 
     @inline(__always)
@@ -444,11 +450,15 @@ private struct JSONTape {
             throw DirectJSONError.typeMismatch(expected: "UInt64")
         }
         if entry.flags != 0 {
-            let d = try decodeDouble(at: index)
-            guard let exact = UInt64(exactly: d) else {
+            let start = Int(entry.a)
+            let end = start &+ Int(entry.b)
+            guard let (isNeg, mag) = JSONByteScanner.parseExactDecimalMagnitude(bytes: base, start: start, end: end) else {
                 throw DirectJSONError.typeMismatch(expected: "UInt64")
             }
-            return exact
+            if isNeg && mag != 0 {
+                throw DirectJSONError.typeMismatch(expected: "UInt64")
+            }
+            return mag
         }
         var p = Int(entry.a)
         let end = p &+ Int(entry.b)
@@ -476,21 +486,22 @@ private struct JSONTape {
         return mag
     }
 
-    @inline(__always)
-    func decodeFloat(at index: Int) throws -> Float {
-        let d = try decodeDouble(at: index)
-        let f = Float(d)
-        guard f.isFinite else {
-            throw DirectJSONError.typeMismatch(expected: "Float")
-        }
-        return f
+    private struct ScannedDecimal {
+        let start: Int
+        let end: Int
+        let mantissa: UInt64
+        let sigDigits: Int
+        let exp10: Int
+        let isNegative: Bool
+        let truncated: Bool
+        let expOverflowed: Bool
     }
 
     @inline(__always)
-    func decodeDouble(at index: Int) throws -> Double {
+    private func scanDecimalComponents(at index: Int, expected: StaticString) throws -> ScannedDecimal {
         let entry = entries[index]
         guard entry.tag == .number else {
-            throw DirectJSONError.typeMismatch(expected: "Double")
+            throw DirectJSONError.typeMismatch(expected: "\(expected)")
         }
         let start = Int(entry.a)
         let end = start &+ Int(entry.b)
@@ -563,8 +574,7 @@ private struct JSONTape {
             if ov { expOverflowed = true } else { exp10 = combined }
         }
 
-        return try JSONByteScanner.finalizeDouble(
-            bytes: base,
+        return ScannedDecimal(
             start: start,
             end: end,
             mantissa: mantissa,
@@ -573,6 +583,38 @@ private struct JSONTape {
             isNegative: isNegative,
             truncated: truncated,
             expOverflowed: expOverflowed
+        )
+    }
+
+    @inline(__always)
+    func decodeFloat(at index: Int) throws -> Float {
+        let dec = try scanDecimalComponents(at: index, expected: "Float")
+        return try JSONByteScanner.finalizeFloat(
+            bytes: base,
+            start: dec.start,
+            end: dec.end,
+            mantissa: dec.mantissa,
+            sigDigits: dec.sigDigits,
+            exp10: dec.exp10,
+            isNegative: dec.isNegative,
+            truncated: dec.truncated,
+            expOverflowed: dec.expOverflowed
+        )
+    }
+
+    @inline(__always)
+    func decodeDouble(at index: Int) throws -> Double {
+        let dec = try scanDecimalComponents(at: index, expected: "Double")
+        return try JSONByteScanner.finalizeDouble(
+            bytes: base,
+            start: dec.start,
+            end: dec.end,
+            mantissa: dec.mantissa,
+            sigDigits: dec.sigDigits,
+            exp10: dec.exp10,
+            isNegative: dec.isNegative,
+            truncated: dec.truncated,
+            expOverflowed: dec.expOverflowed
         )
     }
 
