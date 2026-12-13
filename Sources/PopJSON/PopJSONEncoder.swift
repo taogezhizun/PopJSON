@@ -61,6 +61,7 @@ private struct PopJSONEncodingState {
     static let flagStructuralError: UInt8 = 1 << 1
     static let flagSlowScopeMask: UInt8 = flagAwaitingValue | flagStructuralError
     static let wideKeyTableThreshold = 16
+    static let midScopeCompactMinBytes = 262_144
 
     struct ScopeMeta {
         var generation: UInt32
@@ -106,6 +107,7 @@ private struct PopJSONEncodingState {
         var deadRanges: UnsafeMutablePointer<DeadRange>?
         var deadCount: Int
         var deadCap: Int
+        var deadBytes: Int
         var ownerDepth: Int // -1 when free in pool
     }
 
@@ -595,10 +597,11 @@ private struct PopJSONEncodingState {
         }
         keyTablePool![slotIdx].deadRanges![count] = range
         keyTablePool![slotIdx].deadCount = count &+ 1
+        keyTablePool![slotIdx].deadBytes &+= range.end &- range.start
     }
 
-    /// Single linear compaction pass executed once when a wide object with
-    /// overwritten keys closes, keeping batch overwrites O(n) total.
+    /// Single linear compaction pass executed when a wide object with overwritten
+    /// keys closes, or mid-scope when dead bytes cross the bounded-memory watermark.
     @inline(never)
     private mutating func compactDeadRanges(slotIdx: Int, objStart: Int) {
         let deadCount = keyTablePool![slotIdx].deadCount
@@ -644,6 +647,19 @@ private struct PopJSONEncodingState {
         }
         raw.count = writePos
         keyTablePool![slotIdx].deadCount = 0
+        keyTablePool![slotIdx].deadBytes = 0
+    }
+
+    /// Compacts accumulated dead spans while a wide object is still open and rebuilds
+    /// its key-offset buckets in a single linear pass, capping peak buffer growth at
+    /// O(live) while preserving O(n) amortized overwrite time.
+    @inline(never)
+    private mutating func compactDeadRangesMidScope(slotIdx: Int, objStart: Int, trailingKeyStart: Int) -> Int {
+        let oldCount = raw.count
+        compactDeadRanges(slotIdx: slotIdx, objStart: objStart)
+        let removed = oldCount &- raw.count
+        populateKeyTableBuckets(slotIdx: slotIdx, objStart: objStart, limit: raw.count)
+        return trailingKeyStart &- removed
     }
 
     @inline(__always)
@@ -828,6 +844,7 @@ private struct PopJSONEncodingState {
                 memset(pool[i].buckets!, 0, pool[i].capacity &* MemoryLayout<KeyBucket>.stride)
                 pool[i].count = 0
                 pool[i].deadCount = 0
+                pool[i].deadBytes = 0
                 pool[i].ownerDepth = depth
                 return Int32(i)
             }
@@ -853,6 +870,7 @@ private struct PopJSONEncodingState {
             deadRanges: nil,
             deadCount: 0,
             deadCap: 0,
+            deadBytes: 0,
             ownerDepth: depth
         )
         keyTablePoolCount &+= 1
@@ -889,15 +907,16 @@ private struct PopJSONEncodingState {
     }
 
     @inline(never)
-    private mutating func buildKeyTableForScope(depth: Int, objStart: Int, limit: Int) -> Int32 {
-        let elemCount = elementCountUnchecked(at: depth)
-        let slot = acquireKeyTableSlot(forDepth: depth, minCapacity: max(64, elemCount &* 4))
-        let slotIdx = Int(slot)
-        let buckets = keyTablePool![slotIdx].buckets!
-        let mask = keyTablePool![slotIdx].capacity &- 1
+    private mutating func populateKeyTableBuckets(slotIdx: Int, objStart: Int, limit: Int) {
+        memset(keyTablePool![slotIdx].buckets!, 0, keyTablePool![slotIdx].capacity &* MemoryLayout<KeyBucket>.stride)
         var inserted = 0
         var pos = objStart &+ 1
         while pos < limit {
+            if (inserted &+ 1) &* 2 > keyTablePool![slotIdx].capacity {
+                rehashKeyTable(slotIdx: slotIdx)
+            }
+            let buckets = keyTablePool![slotIdx].buckets!
+            let mask = keyTablePool![slotIdx].capacity &- 1
             let keyStart = pos
             let keyEnd = Self.skipEncodedJSONString(in: raw.buffer, from: keyStart, limit: limit)
             let kLen = keyEnd &- keyStart
@@ -911,6 +930,13 @@ private struct PopJSONEncodingState {
             pos = Self.skipEncodedJSONValue(in: raw.buffer, from: keyEnd &+ 1, limit: limit) &+ 1
         }
         keyTablePool![slotIdx].count = inserted
+    }
+
+    @inline(never)
+    private mutating func buildKeyTableForScope(depth: Int, objStart: Int, limit: Int) -> Int32 {
+        let elemCount = elementCountUnchecked(at: depth)
+        let slot = acquireKeyTableSlot(forDepth: depth, minCapacity: max(64, elemCount &* 4))
+        populateKeyTableBuckets(slotIdx: Int(slot), objStart: objStart, limit: limit)
         if depth < 64 {
             scopeMeta[depth].keyTableSlot = slot
         } else {
@@ -1027,13 +1053,294 @@ private struct PopJSONEncodingState {
                     let oldValStart = oldKeyStart &+ prefix.keyLen &+ 1
                     let oldValEnd = Self.skipEncodedJSONValue(in: raw.buffer, from: oldValStart, limit: prefix.memberStart)
                     let removeEnd = oldValEnd &+ 1
-                    // Record dead byte span in O(1); compacted once in a single linear pass on scope close.
+                    // Record dead byte span in O(1); compact mid-scope if dead bytes cross watermark,
+                    // otherwise compact once in a single linear pass on scope close.
                     appendDeadRange(
                         slotIdx: slotIdx,
                         range: DeadRange(start: existing.keyOffset, end: removeEnd &- objStart)
                     )
                     buckets[b].keyOffset = prefix.keyStart &- objStart
+                    let deadBytes = keyTablePool![slotIdx].deadBytes
+                    let scopeBytes = raw.count &- objStart
+                    if deadBytes >= Self.midScopeCompactMinBytes && deadBytes &* 3 >= scopeBytes {
+                        return compactDeadRangesMidScope(
+                            slotIdx: slotIdx,
+                            objStart: objStart,
+                            trailingKeyStart: prefix.keyStart
+                        )
+                    }
                     return prefix.keyStart
+                }
+            }
+            b = (b &+ 1) & mask
+        }
+    }
+
+    @inline(never)
+    private mutating func reopenExistingScope(startOffset: Int, isObject: Bool) -> (depth: Int, generation: UInt32) {
+        let contentStart = startOffset &+ 1
+        let hasElems = raw.count > contentStart
+        var elemCount = 0
+        var bloom: UInt64 = 0
+        if hasElems {
+            var pos = contentStart
+            if isObject {
+                while pos < raw.count {
+                    let kStart = pos
+                    let kEnd = Self.skipEncodedJSONString(in: raw.buffer, from: kStart, limit: raw.count)
+                    let kLen = kEnd &- kStart
+                    bloom |= Self.encodedKeyBloomMask(buf: raw.buffer, keyStart: kStart, keyLen: kLen)
+                    elemCount &+= 1
+                    let vEnd = Self.skipEncodedJSONValue(in: raw.buffer, from: kEnd &+ 1, limit: raw.count)
+                    pos = vEnd &+ 1
+                }
+            } else {
+                while pos < raw.count {
+                    let vEnd = Self.skipEncodedJSONValue(in: raw.buffer, from: pos, limit: raw.count)
+                    elemCount &+= 1
+                    pos = vEnd &+ 1
+                }
+            }
+        }
+        let d = scopeDepth
+        let gen = nextGeneration
+        nextGeneration = gen == UInt32.max ? 1 : (gen &+ 1)
+        if d < 64 {
+            let bit = UInt64(1) &<< d
+            if isObject {
+                scopeIsObject |= bit
+            } else {
+                scopeIsObject &= ~bit
+            }
+            if hasElems {
+                scopeHasElements |= bit
+            } else {
+                scopeHasElements &= ~bit
+            }
+            scopeMeta[d] = ScopeMeta(
+                generation: gen,
+                keyTableSlot: -1,
+                startOffset: startOffset,
+                elementCount: elemCount,
+                keyBloom: bloom
+            )
+        } else {
+            appendOverflowScope(OverflowScope(
+                isObject: isObject,
+                hasElements: hasElems,
+                generation: gen,
+                keyTableSlot: -1,
+                startOffset: startOffset,
+                elementCount: elemCount,
+                keyBloom: bloom
+            ))
+        }
+        scopeDepth = d &+ 1
+        return (d, gen)
+    }
+
+    @inline(__always)
+    mutating func openOrReopenNestedContainer(
+        depth: Int,
+        generation: UInt32,
+        key: String,
+        keyInt: Int?,
+        isObject: Bool
+    ) -> (depth: Int, generation: UInt32) {
+        guard let prefix = try? prepareKeyedElement(depth: depth, generation: generation, key: key) else {
+            return (-1, 0)
+        }
+        if depth < 64 {
+            let meta = scopeMeta.advanced(by: depth)
+            let count = meta.pointee.elementCount
+            if count == 0 {
+                meta.pointee.elementCount = 1
+                meta.pointee.keyBloom = Self.encodedKeyBloomMask(buf: raw.buffer, keyStart: prefix.keyStart, keyLen: prefix.keyLen)
+                setPathStep(at: depth, keyByteOffset: prefix.keyStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
+                return isObject ? openObject() : openArray()
+            }
+            if meta.pointee.keyTableSlot < 0 && count < Self.wideKeyTableThreshold {
+                let mask = Self.encodedKeyBloomMask(buf: raw.buffer, keyStart: prefix.keyStart, keyLen: prefix.keyLen)
+                let prevBloom = meta.pointee.keyBloom
+                if (prevBloom & mask) != mask {
+                    meta.pointee.keyBloom = prevBloom | mask
+                    meta.pointee.elementCount = count &+ 1
+                    setPathStep(at: depth, keyByteOffset: prefix.keyStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
+                    return isObject ? openObject() : openArray()
+                }
+            }
+        }
+        return openOrReopenNestedContainerSlow(depth: depth, prefix: prefix, keyInt: keyInt, isObject: isObject)
+    }
+
+    @inline(never)
+    private mutating func openOrReopenNestedContainerSlow(
+        depth: Int,
+        prefix: KeyPrefix,
+        keyInt: Int?,
+        isObject: Bool
+    ) -> (depth: Int, generation: UInt32) {
+        guard depth >= 0 && depth < scopeDepth else {
+            return (-1, 0)
+        }
+        let openByte: UInt8 = isObject ? 0x7B : 0x5B
+        let closeByte: UInt8 = isObject ? 0x7D : 0x5D
+        let objStart = startOffset(at: depth)
+        let elemCount = elementCountUnchecked(at: depth)
+        var tableSlot = depth < 64 ? scopeMeta[depth].keyTableSlot : overflowScopes![depth &- 64].keyTableSlot
+
+        if elemCount == 0 {
+            let mask = Self.encodedKeyBloomMask(buf: raw.buffer, keyStart: prefix.keyStart, keyLen: prefix.keyLen)
+            if depth < 64 {
+                scopeMeta[depth].elementCount = 1
+                scopeMeta[depth].keyBloom = mask
+            } else {
+                let idx = depth &- 64
+                overflowScopes![idx].elementCount = 1
+                overflowScopes![idx].keyBloom = mask
+            }
+            setPathStep(at: depth, keyByteOffset: prefix.keyStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
+            return isObject ? openObject() : openArray()
+        }
+
+        // Small objects (<= 16 keys): scan for an existing matching key.
+        if tableSlot < 0 && elemCount < Self.wideKeyTableThreshold {
+            let mask = Self.encodedKeyBloomMask(buf: raw.buffer, keyStart: prefix.keyStart, keyLen: prefix.keyLen)
+            if depth >= 64 {
+                let idx = depth &- 64
+                let prev = overflowScopes![idx].keyBloom
+                if (prev & mask) != mask {
+                    overflowScopes![idx].keyBloom = prev | mask
+                    overflowScopes![idx].elementCount = elemCount &+ 1
+                    setPathStep(at: depth, keyByteOffset: prefix.keyStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
+                    return isObject ? openObject() : openArray()
+                }
+            }
+            var pos = objStart &+ 1
+            while pos < prefix.memberStart {
+                let mStart = pos
+                let kEnd = Self.skipEncodedJSONString(in: raw.buffer, from: mStart, limit: prefix.memberStart)
+                let kLen = kEnd &- mStart
+                let matches = (kLen == prefix.keyLen)
+                    && memcmp(raw.buffer.advanced(by: mStart), raw.buffer.advanced(by: prefix.keyStart), kLen) == 0
+                let oldValStart = kEnd &+ 1
+                let oldValEnd = Self.skipEncodedJSONValue(in: raw.buffer, from: oldValStart, limit: prefix.memberStart)
+                let removeEnd = oldValEnd &+ 1
+                if matches {
+                    if oldValEnd > oldValStart
+                        && raw.buffer[oldValStart] == openByte
+                        && raw.buffer[oldValEnd &- 1] == closeByte {
+                        if oldValEnd == prefix.memberStart {
+                            // Reopen immediately trailing container in place.
+                            raw.count = oldValEnd &- 1
+                            setPathStep(at: depth, keyByteOffset: mStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
+                            return reopenExistingScope(startOffset: oldValStart, isObject: isObject)
+                        }
+                        let innerStart = oldValStart &+ 1
+                        let innerLen = (oldValEnd &- 1) &- innerStart
+                        let newScopeStart = raw.count
+                        raw.writeByte(openByte)
+                        if innerLen > 0 {
+                            raw.ensureCapacity(innerLen)
+                            memcpy(raw.buffer.advanced(by: raw.count), raw.buffer.advanced(by: innerStart), innerLen)
+                            raw.count &+= innerLen
+                        }
+                        let removed = removeEnd &- mStart
+                        let tailLen = raw.count &- removeEnd
+                        if tailLen > 0 {
+                            memmove(raw.buffer.advanced(by: mStart), raw.buffer.advanced(by: removeEnd), tailLen)
+                        }
+                        raw.count &-= removed
+                        setPathStep(at: depth, keyByteOffset: prefix.keyStart &- removed, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
+                        return reopenExistingScope(startOffset: newScopeStart &- removed, isObject: isObject)
+                    }
+                    // Existing value is a scalar or mismatched container kind: replace cleanly.
+                    let removed = removeEnd &- mStart
+                    let tailLen = raw.count &- removeEnd
+                    if tailLen > 0 {
+                        memmove(raw.buffer.advanced(by: mStart), raw.buffer.advanced(by: removeEnd), tailLen)
+                    }
+                    raw.count &-= removed
+                    setPathStep(at: depth, keyByteOffset: prefix.keyStart &- removed, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
+                    return isObject ? openObject() : openArray()
+                }
+                pos = removeEnd
+            }
+            if depth < 64 {
+                scopeMeta[depth].keyBloom |= mask
+                scopeMeta[depth].elementCount = elemCount &+ 1
+            } else {
+                let idx = depth &- 64
+                overflowScopes![idx].keyBloom |= mask
+                overflowScopes![idx].elementCount = elemCount &+ 1
+            }
+            setPathStep(at: depth, keyByteOffset: prefix.keyStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
+            return isObject ? openObject() : openArray()
+        }
+
+        // Wide objects (> 16 keys): O(1) lookup via key-offset table.
+        if tableSlot < 0 {
+            tableSlot = buildKeyTableForScope(depth: depth, objStart: objStart, limit: prefix.memberStart)
+        }
+        let slotIdx = Int(tableSlot)
+        if (keyTablePool![slotIdx].count &+ 1) &* 2 > keyTablePool![slotIdx].capacity {
+            rehashKeyTable(slotIdx: slotIdx)
+        }
+        let buckets = keyTablePool![slotIdx].buckets!
+        let mask = keyTablePool![slotIdx].capacity &- 1
+        let h32 = UInt32(truncatingIfNeeded: Self.hashEncodedKey(buf: raw.buffer, keyStart: prefix.keyStart, keyLen: prefix.keyLen))
+        var b = Int(h32) & mask
+        while true {
+            let existing = buckets[b]
+            if existing.keyOffset == 0 {
+                buckets[b] = KeyBucket(
+                    keyOffset: prefix.keyStart &- objStart,
+                    keyLen: Int32(prefix.keyLen),
+                    hash32: h32
+                )
+                keyTablePool![slotIdx].count &+= 1
+                incrementElementCount(at: depth)
+                setPathStep(at: depth, keyByteOffset: prefix.keyStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
+                return isObject ? openObject() : openArray()
+            }
+            if existing.hash32 == h32 && Int(existing.keyLen) == prefix.keyLen {
+                let oldKeyStart = objStart &+ existing.keyOffset
+                if memcmp(raw.buffer.advanced(by: oldKeyStart), raw.buffer.advanced(by: prefix.keyStart), prefix.keyLen) == 0 {
+                    let oldValStart = oldKeyStart &+ prefix.keyLen &+ 1
+                    let oldValEnd = Self.skipEncodedJSONValue(in: raw.buffer, from: oldValStart, limit: prefix.memberStart)
+                    let removeEnd = oldValEnd &+ 1
+                    if oldValEnd > oldValStart
+                        && raw.buffer[oldValStart] == openByte
+                        && raw.buffer[oldValEnd &- 1] == closeByte {
+                        if oldValEnd == prefix.memberStart {
+                            raw.count = oldValEnd &- 1
+                            setPathStep(at: depth, keyByteOffset: oldKeyStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
+                            return reopenExistingScope(startOffset: oldValStart, isObject: isObject)
+                        }
+                        appendDeadRange(
+                            slotIdx: slotIdx,
+                            range: DeadRange(start: existing.keyOffset, end: removeEnd &- objStart)
+                        )
+                        buckets[b].keyOffset = prefix.keyStart &- objStart
+                        let innerStart = oldValStart &+ 1
+                        let innerLen = (oldValEnd &- 1) &- innerStart
+                        let newScopeStart = raw.count
+                        raw.writeByte(openByte)
+                        if innerLen > 0 {
+                            raw.ensureCapacity(innerLen)
+                            memcpy(raw.buffer.advanced(by: raw.count), raw.buffer.advanced(by: innerStart), innerLen)
+                            raw.count &+= innerLen
+                        }
+                        setPathStep(at: depth, keyByteOffset: prefix.keyStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
+                        return reopenExistingScope(startOffset: newScopeStart, isObject: isObject)
+                    }
+                    appendDeadRange(
+                        slotIdx: slotIdx,
+                        range: DeadRange(start: existing.keyOffset, end: removeEnd &- objStart)
+                    )
+                    buckets[b].keyOffset = prefix.keyStart &- objStart
+                    setPathStep(at: depth, keyByteOffset: prefix.keyStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
+                    return isObject ? openObject() : openArray()
                 }
             }
             b = (b &+ 1) & mask
@@ -1083,6 +1390,7 @@ private struct PopJSONEncodingState {
         if let pool = keyTablePool {
             for i in 0..<keyTablePoolCount where pool[i].ownerDepth >= cp.scopeDepth {
                 pool[i].deadCount = 0
+                pool[i].deadBytes = 0
                 pool[i].ownerDepth = -1
             }
         }
@@ -1629,24 +1937,24 @@ private struct PopKeyedEncodingContainer<Key: CodingKey>: KeyedEncodingContainer
         keyedBy keyType: NestedKey.Type,
         forKey key: Key
     ) -> KeyedEncodingContainer<NestedKey> {
-        guard let prefix = try? state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue) else {
-            return KeyedEncodingContainer(PopKeyedEncodingContainer<NestedKey>(state: state, depth: -1, generation: 0))
-        }
-        let finalKeyStart = state.pointee.finishKeyedMember(depth: depth, prefix: prefix)
-        let keyInt = key.intValue
-        state.pointee.setPathStep(at: depth, keyByteOffset: finalKeyStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
-        let (nestedDepth, nestedGen) = state.pointee.openObject()
+        let (nestedDepth, nestedGen) = state.pointee.openOrReopenNestedContainer(
+            depth: depth,
+            generation: generation,
+            key: key.stringValue,
+            keyInt: key.intValue,
+            isObject: true
+        )
         return KeyedEncodingContainer(PopKeyedEncodingContainer<NestedKey>(state: state, depth: nestedDepth, generation: nestedGen))
     }
 
     mutating func nestedUnkeyedContainer(forKey key: Key) -> any UnkeyedEncodingContainer {
-        guard let prefix = try? state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue) else {
-            return PopUnkeyedEncodingContainer(state: state, depth: -1, generation: 0)
-        }
-        let finalKeyStart = state.pointee.finishKeyedMember(depth: depth, prefix: prefix)
-        let keyInt = key.intValue
-        state.pointee.setPathStep(at: depth, keyByteOffset: finalKeyStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
-        let (nestedDepth, nestedGen) = state.pointee.openArray()
+        let (nestedDepth, nestedGen) = state.pointee.openOrReopenNestedContainer(
+            depth: depth,
+            generation: generation,
+            key: key.stringValue,
+            keyInt: key.intValue,
+            isObject: false
+        )
         return PopUnkeyedEncodingContainer(state: state, depth: nestedDepth, generation: nestedGen)
     }
 

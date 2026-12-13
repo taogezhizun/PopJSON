@@ -1413,6 +1413,196 @@ import Testing
         }
     }
 
+    @Test("v1.1.6 review regressions: repeated nested containers, Decimal/Float tree parity, Data/URL dataCorrupted, wide sibling slots, mid-scope compaction watermark")
+    func review116Regressions() throws {
+        // 1. Repeated nestedContainer / nestedUnkeyedContainer merges instead of dropping prior fields/elements.
+        enum Part: String, CodingKey { case profile, tags, other, a, b, c }
+        struct DynKey: CodingKey {
+            let stringValue: String
+            var intValue: Int? { nil }
+            init(_ s: String) { self.stringValue = s }
+            init(stringValue: String) { self.stringValue = stringValue }
+            init?(intValue: Int) { nil }
+        }
+        struct RepeatedNested: Encodable {
+            let array: Bool
+            let interleavedOther: Bool
+            let wideParent: Bool
+            let wideChild: Bool
+            func encode(to encoder: Encoder) throws {
+                var root = encoder.container(keyedBy: DynKey.self)
+                if wideParent {
+                    for i in 0..<24 {
+                        try root.encode(i, forKey: DynKey("pad_\(i)"))
+                    }
+                }
+                if array {
+                    do {
+                        var t = root.nestedUnkeyedContainer(forKey: DynKey("tags"))
+                        try t.encode(1)
+                    }
+                    if interleavedOther {
+                        try root.encode(99, forKey: DynKey("other"))
+                    }
+                    do {
+                        var t = root.nestedUnkeyedContainer(forKey: DynKey("tags"))
+                        #expect(t.count == 1)
+                        try t.encode(2)
+                    }
+                } else {
+                    do {
+                        var p = root.nestedContainer(keyedBy: DynKey.self, forKey: DynKey("profile"))
+                        if wideChild {
+                            for i in 0..<24 { try p.encode(i, forKey: DynKey("f_\(i)")) }
+                        }
+                        try p.encode(1, forKey: DynKey("a"))
+                    }
+                    if interleavedOther {
+                        try root.encode(99, forKey: DynKey("other"))
+                    }
+                    do {
+                        var p = root.nestedContainer(keyedBy: DynKey.self, forKey: DynKey("profile"))
+                        try p.encode(2, forKey: DynKey("b"))
+                        if wideChild {
+                            // Overwrite an existing key inside a reopened wide child.
+                            try p.encode(100, forKey: DynKey("f_0"))
+                            try p.encode(200, forKey: DynKey("f_23"))
+                        }
+                    }
+                }
+            }
+        }
+        for array in [false, true] {
+            for interleaved in [false, true] {
+                for wideParent in [false, true] {
+                    let wideChildOptions = array ? [false] : [false, true]
+                    for wideChild in wideChildOptions {
+                        let model = RepeatedNested(
+                            array: array,
+                            interleavedOther: interleaved,
+                            wideParent: wideParent,
+                            wideChild: wideChild
+                        )
+                        let fndVal = try JSONValue.decode(from: JSONEncoder().encode(model))
+                        let popBytes = try PopJSONEncoder().encode(model)
+                        let popVal = try JSONValue.decode(from: popBytes)
+                        let treeVal = try JSONValueEncoder().encode(model)
+                        #expect(popVal == fndVal)
+                        #expect(treeVal == fndVal)
+                    }
+                }
+            }
+        }
+
+        // 2. JSONValueEncoder Decimal tree parity and exact round-trip across cent values.
+        struct Price: Codable, Equatable { let amount: Decimal }
+        for cents in [0, 1, 7, 11, 100, 1999, 12345, 99999] {
+            let expected = Price(amount: Decimal(cents) / 100)
+            let ref = try JSONValue.decode(from: JSONEncoder().encode(expected))
+            let tree = try JSONValueEncoder().encode(expected)
+            #expect(tree == ref)
+            #expect(try JSONValueDecoder().decode(Price.self, from: tree) == expected)
+        }
+
+        // 3. JSONValueEncoder Float tree parity across keyed, unkeyed, and single-value containers.
+        struct Sensor: Codable, Equatable { let value: Float; let list: [Float] }
+        for i in [0, 1, 10, 33, 199, 9999] {
+            let f = Float(i) / 100
+            let expected = Sensor(value: f, list: [f, -f, Float(0.1)])
+            let ref = try JSONValue.decode(from: JSONEncoder().encode(expected))
+            let tree = try JSONValueEncoder().encode(expected)
+            #expect(tree == ref)
+            #expect(try JSONValueDecoder().decode(Sensor.self, from: tree) == expected)
+        }
+        let negZeroTree = try JSONValueEncoder().encode(Float(-0.0))
+        if case .number(let n) = negZeroTree {
+            #expect(n == 0.0 && n.sign == .minus)
+        } else {
+            Issue.record("Expected number for -0.0 Float")
+        }
+
+        // 4. JSONValueDecoder Data / URL error taxonomy parity (dataCorrupted vs typeMismatch vs valueNotFound).
+        struct Blob<T: Decodable>: Decodable { let value: T }
+        func classifyDecode(_ op: () throws -> Void) -> String {
+            do { try op(); return "accepted" }
+            catch DecodingError.dataCorrupted(let c) { return "corrupt:" + c.codingPath.map(\.stringValue).joined(separator: "/") }
+            catch DecodingError.typeMismatch(_, let c) { return "mismatch:" + c.codingPath.map(\.stringValue).joined(separator: "/") }
+            catch DecodingError.valueNotFound(_, let c) { return "null:" + c.codingPath.map(\.stringValue).joined(separator: "/") }
+            catch { return "other:\(error)" }
+        }
+        for raw in [#""AQID""#, #""!bad!""#, "123", "null"] {
+            let d = Data("{\"value\":\(raw)}".utf8)
+            let v = try JSONValue.decode(from: d)
+            let f = classifyDecode { _ = try JSONDecoder().decode(Blob<Data>.self, from: d) }
+            let p = classifyDecode { _ = try PopJSONDecoder().decode(Blob<Data>.self, from: d) }
+            let t = classifyDecode { _ = try JSONValueDecoder().decode(Blob<Data>.self, from: v) }
+            #expect(p == f)
+            #expect(t == f)
+        }
+        for raw in [#""https://example.com""#, #""http://[""#, "123", "null"] {
+            let d = Data("{\"value\":\(raw)}".utf8)
+            let v = try JSONValue.decode(from: d)
+            let f = classifyDecode { _ = try JSONDecoder().decode(Blob<URL>.self, from: d) }
+            let p = classifyDecode { _ = try PopJSONDecoder().decode(Blob<URL>.self, from: d) }
+            let t = classifyDecode { _ = try JSONValueDecoder().decode(Blob<URL>.self, from: v) }
+            #expect(p == f)
+            #expect(t == f)
+        }
+
+        // 5. Simultaneously held wide sibling containers (both <= 32 inline ring and > 32 overflow table).
+        struct InterleavedWideSiblings: Decodable {
+            let results: [[String: Int]]
+            init(from decoder: Decoder) throws {
+                var arr = try decoder.unkeyedContainer()
+                var containers: [KeyedDecodingContainer<DynKey>] = []
+                while !arr.isAtEnd {
+                    containers.append(try arr.nestedContainer(keyedBy: DynKey.self))
+                }
+                let allKeyLists = containers.map(\.allKeys)
+                var dicts = Array(repeating: [String: Int](), count: containers.count)
+                let maxKeys = allKeyLists.map(\.count).max() ?? 0
+                for kIdx in 0..<maxKeys {
+                    for cIdx in containers.indices where kIdx < allKeyLists[cIdx].count {
+                        let key = allKeyLists[cIdx][kIdx]
+                        dicts[cIdx][key.stringValue] = try containers[cIdx].decode(Int.self, forKey: key)
+                    }
+                }
+                results = dicts
+            }
+        }
+        let siblingCount = 48 // Exceeds 32-slot inline ring to exercise evicted overflow lookup table
+        let keysPerSibling = 40
+        let expectedSiblings: [[String: Int]] = (0..<siblingCount).map { s in
+            Dictionary(uniqueKeysWithValues: (0..<keysPerSibling).map { k in ("k_\(k)", s * 1000 + k) })
+        }
+        let sibBytes = try JSONEncoder().encode(expectedSiblings)
+        let decodedSiblings = try PopJSONDecoder().decode(InterleavedWideSiblings.self, from: sibBytes)
+        #expect(decodedSiblings.results == expectedSiblings)
+
+        // 6. Multi-round large-field overwrites trigger mid-scope compaction cleanly with exact output.
+        struct LargeRounds: Encodable {
+            let rounds: Int
+            let keys: Int
+            func encode(to encoder: Encoder) throws {
+                for r in 0..<rounds {
+                    var c = encoder.container(keyedBy: DynKey.self)
+                    let payload = String(repeating: String(r), count: 8192)
+                    for i in 0..<keys {
+                        try c.encode(payload, forKey: DynKey("field_\(i)"))
+                    }
+                }
+            }
+        }
+        let largeData = try PopJSONEncoder().encode(LargeRounds(rounds: 5, keys: 64))
+        #expect(largeData.filter { $0 == 0x3A }.count == 64)
+        let largeDecoded = try JSONDecoder().decode([String: String].self, from: largeData)
+        #expect(largeDecoded.count == 64)
+        let expectedVal = String(repeating: "4", count: 8192)
+        for i in 0..<64 {
+            #expect(largeDecoded["field_\(i)"] == expectedVal)
+        }
+    }
+
     private static func captureEncodeInvalidPath(_ operation: () throws -> Data) -> String {
         do {
             _ = try operation()

@@ -281,8 +281,10 @@ private struct JSONTape {
     let inlinePathNodes: UnsafeMutablePointer<PathNode>
     let maxDepth: Int
     var inlineSlotsInitialized: UInt32 = 0
+    var nextInlineSlot: Int = 0
     var overflowSlots: UnsafeMutablePointer<KeyedLookupSlot>? = nil
     var overflowSlotsCapacity: Int = 0
+    var overflowSlotsCount: Int = 0
     var pathNodeCount: Int = 0
     var overflowPathNodes: UnsafeMutablePointer<PathNode>? = nil
     var overflowPathCapacity: Int = 0
@@ -332,6 +334,7 @@ private struct JSONTape {
             ov.deallocate()
             overflowSlots = nil
             overflowSlotsCapacity = 0
+            overflowSlotsCount = 0
         }
         if let ovp = overflowPathNodes {
             free(ovp)
@@ -483,31 +486,92 @@ private struct JSONTape {
         )
     }
 
+    /// Allocates or reuses a stack-hosted lookup slot for a wide object (`> 16` keys).
+    /// Uses a 32-slot ring rather than depth indexing so simultaneously live sibling
+    /// wide containers never evict each other's hash tables.
     @inline(__always)
-    mutating func lookupSlotPointer(forDepth depth: Int) -> UnsafeMutablePointer<KeyedLookupSlot> {
-        if depth < Self.inlineSlotCount {
-            let bit = UInt32(1) &<< depth
-            let ptr = inlineSlots.advanced(by: depth)
-            if (inlineSlotsInitialized & bit) == 0 {
-                ptr.initialize(to: KeyedLookupSlot())
-                inlineSlotsInitialized |= bit
-            }
-            return ptr
+    mutating func acquireWideLookupSlot(forObject objectIndex: Int) -> UnsafeMutablePointer<KeyedLookupSlot> {
+        // Fast reuse when reopening the exact same wide object container.
+        let prevIdx = (nextInlineSlot &- 1) & (Self.inlineSlotCount &- 1)
+        if (inlineSlotsInitialized & (UInt32(1) &<< prevIdx)) != 0
+            && inlineSlots[prevIdx].objectIndex == objectIndex {
+            return inlineSlots.advanced(by: prevIdx)
         }
-        return overflowSlotPointer(forDepth: depth)
+        let idx = nextInlineSlot
+        nextInlineSlot = (idx &+ 1) & (Self.inlineSlotCount &- 1)
+        let bit = UInt32(1) &<< idx
+        let ptr = inlineSlots.advanced(by: idx)
+        if (inlineSlotsInitialized & bit) == 0 {
+            ptr.initialize(to: KeyedLookupSlot())
+            inlineSlotsInitialized |= bit
+        }
+        ptr.pointee.objectIndex = objectIndex
+        ptr.pointee.hint = objectIndex &+ 1
+        ptr.pointee.linearSteps = 0
+        ptr.pointee.tableBuilt = false
+        ptr.pointee.hasDuplicates = false
+        return ptr
     }
 
+    /// Cold-path persistent slot lookup for a wide object evicted from the 32-slot
+    /// inline ring (when > 32 wide containers are held open simultaneously).
+    /// Keyed by `objectIndex` in an open-addressed table so interleaved reads stay O(1).
     @inline(never)
-    private mutating func overflowSlotPointer(forDepth depth: Int) -> UnsafeMutablePointer<KeyedLookupSlot> {
+    mutating func acquireEvictedSlot(forObject objectIndex: Int) -> UnsafeMutablePointer<KeyedLookupSlot> {
         if overflowSlots == nil {
-            let cap = max(64, maxDepth &+ 4)
+            let cap = 64
             let ptr = UnsafeMutablePointer<KeyedLookupSlot>.allocate(capacity: cap)
             ptr.initialize(repeating: KeyedLookupSlot(), count: cap)
             overflowSlots = ptr
             overflowSlotsCapacity = cap
+            overflowSlotsCount = 0
+        } else if (overflowSlotsCount &+ 1) &* 2 > overflowSlotsCapacity {
+            rehashOverflowSlots()
         }
-        let clamped = depth < overflowSlotsCapacity ? depth : (overflowSlotsCapacity &- 1)
-        return overflowSlots!.advanced(by: clamped)
+        let slots = overflowSlots!
+        let mask = overflowSlotsCapacity &- 1
+        var b = Int(truncatingIfNeeded: UInt64(bitPattern: Int64(objectIndex)) &* 0x9E37_79B9_7F4A_7C15) & mask
+        while true {
+            let existing = slots[b].objectIndex
+            if existing == objectIndex {
+                return slots.advanced(by: b)
+            }
+            if existing < 0 {
+                slots[b].objectIndex = objectIndex
+                slots[b].hint = objectIndex &+ 1
+                slots[b].linearSteps = 0
+                slots[b].tableBuilt = false
+                slots[b].hasDuplicates = false
+                overflowSlotsCount &+= 1
+                return slots.advanced(by: b)
+            }
+            b = (b &+ 1) & mask
+        }
+    }
+
+    @inline(never)
+    private mutating func rehashOverflowSlots() {
+        let oldCap = overflowSlotsCapacity
+        let newCap = oldCap &* 2
+        let newSlots = UnsafeMutablePointer<KeyedLookupSlot>.allocate(capacity: newCap)
+        newSlots.initialize(repeating: KeyedLookupSlot(), count: newCap)
+        let oldSlots = overflowSlots!
+        let newMask = newCap &- 1
+        var i = 0
+        while i < oldCap {
+            let entry = oldSlots[i]
+            if entry.objectIndex >= 0 {
+                var b = Int(truncatingIfNeeded: UInt64(bitPattern: Int64(entry.objectIndex)) &* 0x9E37_79B9_7F4A_7C15) & newMask
+                while newSlots[b].objectIndex >= 0 {
+                    b = (b &+ 1) & newMask
+                }
+                newSlots[b] = entry
+            }
+            i &+= 1
+        }
+        oldSlots.deallocate()
+        overflowSlots = newSlots
+        overflowSlotsCapacity = newCap
     }
 
     @inline(never)
@@ -1516,15 +1580,7 @@ private struct PopTapeDecoder: Decoder {
         let memberCount = Int(entry.a)
         let lookupSlot: UnsafeMutablePointer<KeyedLookupSlot>?
         if memberCount > JSONTape.smallObjectKeyThreshold {
-            let slot = tape.pointee.lookupSlotPointer(forDepth: depth)
-            if slot.pointee.objectIndex != index {
-                slot.pointee.objectIndex = index
-                slot.pointee.hint = index &+ 1
-                slot.pointee.linearSteps = 0
-                slot.pointee.tableBuilt = false
-                slot.pointee.hasDuplicates = false
-            }
-            lookupSlot = slot
+            lookupSlot = tape.pointee.acquireWideLookupSlot(forObject: index)
         } else {
             lookupSlot = nil
         }
@@ -1871,7 +1927,10 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
         var keys: [Key] = []
         keys.reserveCapacity(memberCount)
         let needDedup: Bool
-        if let slot = lookupSlot, slot.pointee.objectIndex == objectIndex {
+        if let rawSlot = lookupSlot {
+            let slot = rawSlot.pointee.objectIndex == objectIndex
+                ? rawSlot
+                : tape.pointee.acquireEvictedSlot(forObject: objectIndex)
             if !slot.pointee.tableBuilt {
                 tape.pointee.buildKeyTable(
                     into: slot,
@@ -1898,24 +1957,16 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
 
     @inline(never)
     private func findValueIndexWide(
-        slot: UnsafeMutablePointer<KeyedLookupSlot>,
+        slot rawSlot: UnsafeMutablePointer<KeyedLookupSlot>,
         utf8Base: UnsafePointer<UInt8>?,
         length len: Int,
         length32 len32: Int32,
         aux: UInt16
     ) -> Int? {
         let firstKeyIdx = objectIndex &+ 1
-        guard slot.pointee.objectIndex == objectIndex else {
-            var cur = firstKeyIdx
-            while cur < endIndex {
-                let valIdx = cur &+ 1
-                if tape.pointee.keyEquals(at: cur, utf8Base: utf8Base, length: len, length32: len32, aux: aux) {
-                    return valIdx
-                }
-                cur = tape.pointee.nextIndex(after: valIdx)
-            }
-            return nil
-        }
+        let slot = rawSlot.pointee.objectIndex == objectIndex
+            ? rawSlot
+            : tape.pointee.acquireEvictedSlot(forObject: objectIndex)
 
         if !slot.pointee.tableBuilt {
             var steps = slot.pointee.linearSteps

@@ -63,14 +63,18 @@ private final class JSONValueEncoding: Encoder {
             return .string(data.base64EncodedString())
         case let url as URL:
             return .string(url.absoluteString)
+        case let float as Float:
+            return try checkedFloat(float, codingPath: codingPath)
         case let decimal as Decimal:
-            guard !decimal.isNaN else {
+            guard !decimal.isNaN,
+                  let double = Double(decimal.description),
+                  double.isFinite else {
                 throw EncodingError.invalidValue(decimal, EncodingError.Context(
                     codingPath: codingPath,
                     debugDescription: "Unable to encode non-finite Decimal directly in JSON."
                 ))
             }
-            return try checkedNumber(NSDecimalNumber(decimal: decimal).doubleValue, codingPath: codingPath)
+            return .number(double)
         default:
             let encoder = JSONValueEncoding(codingPath: codingPath)
             try value.encode(to: encoder)
@@ -121,6 +125,36 @@ private final class EncodedObject {
         return child
     }
 
+    func nestedObject(for key: String, codingPath: [any CodingKey]) -> EncodedObject {
+        if let existingChild = children[key], case .object(let existing) = existingChild.storage {
+            return existing
+        }
+        let obj = EncodedObject()
+        if children[key] == nil, case .object(let dict) = values[key] {
+            obj.values = dict
+        }
+        let child = JSONValueEncoding(codingPath: codingPath)
+        child.storage = .object(obj)
+        values[key] = nil
+        children[key] = child
+        return obj
+    }
+
+    func nestedArray(for key: String, codingPath: [any CodingKey]) -> EncodedArray {
+        if let existingChild = children[key], case .array(let existing) = existingChild.storage {
+            return existing
+        }
+        let arr = EncodedArray()
+        if children[key] == nil, case .array(let elements) = values[key] {
+            arr.values = elements
+        }
+        let child = JSONValueEncoding(codingPath: codingPath)
+        child.storage = .array(arr)
+        values[key] = nil
+        children[key] = child
+        return arr
+    }
+
     var value: JSONValue {
         guard !children.isEmpty else { return .object(values) }
         var merged = values
@@ -164,6 +198,16 @@ private func checkedNumber(_ value: Double, codingPath: [any CodingKey]) throws 
     return .number(value)
 }
 
+private func checkedFloat(_ value: Float, codingPath: [any CodingKey]) throws -> JSONValue {
+    guard value.isFinite else {
+        throw EncodingError.invalidValue(value, EncodingError.Context(
+            codingPath: codingPath,
+            debugDescription: "Unable to encode \(value) directly in JSON."
+        ))
+    }
+    return .number(Double(String(value)) ?? Double(value))
+}
+
 private struct JSONValueKeyedEncoding<Key: CodingKey>: KeyedEncodingContainerProtocol {
     let object: EncodedObject
     let codingPath: [any CodingKey]
@@ -177,7 +221,7 @@ private struct JSONValueKeyedEncoding<Key: CodingKey>: KeyedEncodingContainerPro
         set(try checkedNumber(value, codingPath: codingPath + [key]), key)
     }
     mutating func encode(_ value: Float, forKey key: Key) throws {
-        set(try checkedNumber(Double(value), codingPath: codingPath + [key]), key)
+        set(try checkedFloat(value, codingPath: codingPath + [key]), key)
     }
     mutating func encode(_ value: Int, forKey key: Key) { set(number(value), key) }
     mutating func encode(_ value: Int8, forKey key: Key) { set(number(value), key) }
@@ -201,11 +245,15 @@ private struct JSONValueKeyedEncoding<Key: CodingKey>: KeyedEncodingContainerPro
         keyedBy keyType: NestedKey.Type,
         forKey key: Key
     ) -> KeyedEncodingContainer<NestedKey> {
-        object.child(for: key.stringValue, codingPath: codingPath + [key]).container(keyedBy: keyType)
+        let path = codingPath + [key]
+        let nested = object.nestedObject(for: key.stringValue, codingPath: path)
+        return KeyedEncodingContainer(JSONValueKeyedEncoding<NestedKey>(object: nested, codingPath: path))
     }
 
     mutating func nestedUnkeyedContainer(forKey key: Key) -> any UnkeyedEncodingContainer {
-        object.child(for: key.stringValue, codingPath: codingPath + [key]).unkeyedContainer()
+        let path = codingPath + [key]
+        let nested = object.nestedArray(for: key.stringValue, codingPath: path)
+        return JSONValueUnkeyedEncoding(array: nested, codingPath: path)
     }
 
     mutating func superEncoder() -> any Encoder {
@@ -230,7 +278,7 @@ private struct JSONValueUnkeyedEncoding: UnkeyedEncodingContainer {
     mutating func encode(_ value: Bool) { append(.bool(value)) }
     mutating func encode(_ value: String) { append(.string(value)) }
     mutating func encode(_ value: Double) throws { append(try checkedNumber(value, codingPath: nextPath)) }
-    mutating func encode(_ value: Float) throws { append(try checkedNumber(Double(value), codingPath: nextPath)) }
+    mutating func encode(_ value: Float) throws { append(try checkedFloat(value, codingPath: nextPath)) }
     mutating func encode(_ value: Int) { append(number(value)) }
     mutating func encode(_ value: Int8) { append(number(value)) }
     mutating func encode(_ value: Int16) { append(number(value)) }
@@ -274,7 +322,7 @@ private struct JSONValueSingleEncoding: SingleValueEncodingContainer {
     mutating func encode(_ value: Bool) { set(.bool(value)) }
     mutating func encode(_ value: String) { set(.string(value)) }
     mutating func encode(_ value: Double) throws { set(try checkedNumber(value, codingPath: codingPath)) }
-    mutating func encode(_ value: Float) throws { set(try checkedNumber(Double(value), codingPath: codingPath)) }
+    mutating func encode(_ value: Float) throws { set(try checkedFloat(value, codingPath: codingPath)) }
     mutating func encode(_ value: Int) { set(number(value)) }
     mutating func encode(_ value: Int8) { set(number(value)) }
     mutating func encode(_ value: Int16) { set(number(value)) }
@@ -319,14 +367,22 @@ private struct JSONValueDecoding: Decoder {
 
     static func unbox<T: Decodable>(_ value: JSONValue, as type: T.Type, codingPath: [any CodingKey]) throws -> T {
         if type == Data.self {
-            guard case .string(let string) = value, let data = Data(base64Encoded: string) else {
-                throw mismatch(type, value, codingPath)
+            guard case .string(let string) = value else { throw mismatch(type, value, codingPath) }
+            guard let data = Data(base64Encoded: string) else {
+                throw DecodingError.dataCorrupted(DecodingError.Context(
+                    codingPath: codingPath,
+                    debugDescription: "Encountered Data is not valid Base64."
+                ))
             }
             return data as! T
         }
         if type == URL.self {
-            guard case .string(let string) = value, let url = URL(string: string) else {
-                throw mismatch(type, value, codingPath)
+            guard case .string(let string) = value else { throw mismatch(type, value, codingPath) }
+            guard let url = URL(string: string) else {
+                throw DecodingError.dataCorrupted(DecodingError.Context(
+                    codingPath: codingPath,
+                    debugDescription: "Invalid URL string."
+                ))
             }
             return url as! T
         }
