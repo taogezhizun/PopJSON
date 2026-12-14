@@ -5,7 +5,11 @@ import Glibc
 #elseif canImport(Musl)
 import Musl
 #endif
-import Foundation
+#if canImport(FoundationEssentials)
+public import FoundationEssentials
+#else
+public import Foundation
+#endif
 
 /// High-performance, pure-Swift `Codable` JSON encoder that streams UTF-8 bytes
 /// directly into a single contiguous raw buffer with zero intermediate DOM.

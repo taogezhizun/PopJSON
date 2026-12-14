@@ -27,6 +27,26 @@ jobs:
         run: swift test
       - name: Build release
         run: swift build -c release
+      - name: Verify FoundationEssentials-only linkage
+        run: |
+          set -euo pipefail
+          OBJS=()
+          while IFS= read -r obj; do
+            OBJS+=("$obj")
+          done < <(find .build -type f \( -path '*release*/*PopJSON*.build/*.o' -o -path '*Release*/*PopJSON*.build/*.o' \) ! -path '*Tests*')
+          if [ "${#OBJS[@]}" -eq 0 ]; then
+            echo "ERROR: No compiled PopJSON release object files found" >&2
+            exit 1
+          fi
+          SYMS=$(nm -u "${OBJS[@]}")
+          if ! grep -Fq '$s20FoundationEssentials' <<< "$SYMS"; then
+            echo "ERROR: Expected FoundationEssentials symbol references in PopJSON objects" >&2
+            exit 1
+          fi
+          if grep -E '(\$s10Foundation|FoundationInternationalization|CoreFoundation|_FoundationICU|Dispatch)' <<< "$SYMS"; then
+            echo "ERROR: Unexpected legacy Foundation/CF/ICU/Dispatch linkage detected in PopJSON" >&2
+            exit 1
+          fi
 
   macos:
     name: macOS

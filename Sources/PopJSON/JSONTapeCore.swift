@@ -5,7 +5,11 @@ import Glibc
 #elseif canImport(Musl)
 import Musl
 #endif
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 // MARK: - Compact 12-Byte Tape Entry
 
@@ -429,7 +433,7 @@ internal struct TapeBuilder {
 // MARK: - Pure Read-Only Tape Primitives (Shared by PopJSONDecoder & PopJSONDocument)
 
 internal enum TapeReader {
-    private static let posixLocale = Locale(identifier: "en_US_POSIX")
+    internal static let posixLocale = Locale(identifier: "en_US_POSIX")
 
     internal struct ScannedDecimal {
         let start: Int

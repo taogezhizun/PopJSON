@@ -1,11 +1,15 @@
 #if canImport(Darwin)
-import Darwin
+public import Darwin
 #elseif canImport(Glibc)
-import Glibc
+public import Glibc
 #elseif canImport(Musl)
-import Musl
+public import Musl
 #endif
-import Foundation
+#if canImport(FoundationEssentials)
+public import FoundationEssentials
+#else
+public import Foundation
+#endif
 
 /// Errors thrown by PopJSON's direct UTF-8 JSON parser and writer.
 public enum DirectJSONError: Error, Sendable, Equatable {

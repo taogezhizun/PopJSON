@@ -5,7 +5,11 @@ import Glibc
 #elseif canImport(Musl)
 import Musl
 #endif
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Pay-only-if-used raw-byte post-processor for compact RFC 8259 JSON produced by
 /// `PopJSONEncoder`. Handles `.sortedKeys`, `.prettyPrinted`,

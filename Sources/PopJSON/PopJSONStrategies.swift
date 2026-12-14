@@ -5,7 +5,11 @@ import Glibc
 #elseif canImport(Musl)
 import Musl
 #endif
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 // MARK: - Shared 1-Byte Strategy Tags (Zero-ARC Hot-Path Representation)
 
@@ -422,7 +426,7 @@ internal enum PopJSONISO8601 {
     /// into `raw` with zero String allocation on the common `1583...9999` range.
     @inline(__always)
     static func writeDate(_ date: Date, to raw: inout RawJSONBuffer) {
-        let refSecs = floor(date.timeIntervalSinceReferenceDate)
+        let refSecs = date.timeIntervalSinceReferenceDate.rounded(.down)
         if refSecs >= minFastRefSeconds && refSecs <= maxFastRefSeconds {
             let whole = Int64(refSecs) &+ referenceDateOffsetSeconds
             var days = whole / 86_400

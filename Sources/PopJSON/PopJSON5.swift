@@ -5,7 +5,6 @@ import Glibc
 #elseif canImport(Musl)
 import Musl
 #endif
-import Foundation
 
 /// Isolated single-pass JSON5 1.0.0 scanner that validates UTF-8 and builds a
 /// canonical RFC 8259-compatible UTF-8 byte buffer paired with PopJSON's compact

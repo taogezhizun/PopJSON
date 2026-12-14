@@ -5,7 +5,11 @@ import Glibc
 #elseif canImport(Musl)
 import Musl
 #endif
-import Foundation
+#if canImport(FoundationEssentials)
+public import FoundationEssentials
+#else
+public import Foundation
+#endif
 import Synchronization
 
 /// Read-only, zero-bridging lazy JSON DOM backed by PopJSON's single-pass 12-byte

@@ -21,7 +21,10 @@ let package = Package(
     targets: [
         .target(
             name: "PopJSON",
-            dependencies: []
+            dependencies: [],
+            swiftSettings: [
+                .enableUpcomingFeature("InternalImportsByDefault"),
+            ]
         ),
         .testTarget(
             name: "PopJSONTests",

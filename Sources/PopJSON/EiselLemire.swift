@@ -1,5 +1,3 @@
-import Foundation
-
 /// Pure-Swift Eisel-Lemire exact IEEE-754 `Double` parser.
 ///
 /// Converts `(significand, exp10)` with up to 19 significant decimal digits and

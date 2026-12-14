@@ -1,5 +1,3 @@
-import Foundation
-
 /// Pure-Swift Ryu (`d2s`) shortest round-trip IEEE-754 `Double` formatter.
 ///
 /// Formats any finite `Double` directly into an `UnsafeMutablePointer<UInt8>`

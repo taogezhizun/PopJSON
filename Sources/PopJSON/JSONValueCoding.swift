@@ -1,4 +1,8 @@
+#if canImport(FoundationEssentials)
+import FoundationEssentials
+#else
 import Foundation
+#endif
 
 /// Encodes a value straight into a `JSONValue`, as encoding it with a
 /// default `JSONEncoder` and decoding the result as `JSONValue` would, but
@@ -683,7 +687,7 @@ private struct JSONValueDecoding: Decoder {
 
     private static func decimalFromFiniteDouble(_ number: Double) -> Decimal? {
         guard number.isFinite else { return nil }
-        let posix = Locale(identifier: "en_US_POSIX")
+        let posix = TapeReader.posixLocale
         let text = String(number)
         if let dec = Decimal(string: text, locale: posix), !dec.isNaN {
             return dec

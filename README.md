@@ -14,7 +14,7 @@ PopJSON is designed from the ground up for Swift value types and Swift's ABI. **
 ## Why PopJSON?
 
 - **Pure Swift, zero external dependencies**: No C libraries, no unsafe C-interop build/audit surface, zero transitive dependencies in consumers' `Package.resolved`.
-- **Portable**: Supports macOS 15+, iOS 18+, tvOS 18+, watchOS 11+ (including `arm64_32`), visionOS 2+, and Linux (`swift-tools-version: 6.3`).
+- **Portable & minimal footprint**: Supports macOS 15+, iOS 18+, tvOS 18+, watchOS 11+ (including `arm64_32`), visionOS 2+, and Linux (`swift-tools-version: 6.3`); uses `FoundationEssentials` where available (Linux / non-Darwin) with zero `CoreFoundation`, `FoundationInternationalization`, or ICU linkage.
 - **Four progressive API tiers** — pay only for the abstraction you need:
   1. **Drop-in Standard `Codable`**: `PopJSONDecoder` & `PopJSONEncoder` work with any existing `Codable` struct, enum, array, or dictionary — zero model changes required (**1.8×–6.9× vs Foundation**, up to **1.15 GB/s** encode / **997 MB/s** decode), with `Sendable` support for `key*Strategy` (`snake_case` / `.custom`), `outputFormatting` (`.prettyPrinted`, `.indentationTwoSpaces`, `.sortedKeys`, `.escapeSlashes`, `.escapeUnicode`, `.newlineAtEnd`), `nonConformingFloat*Strategy`, pure-Swift `.iso8601` / `.base64` / `.custom` Date & Data strategies, and `userInfo`.
   2. **Read-Only Lazy DOM (`PopJSONDocument`)**: Zero-bridging, `Sendable` tape-backed DOM for fast sparse reads, RFC 6901 JSON Pointer (`doc[pointer: "/a~1b/0"]`), zero-copy UTF-8 string/number inspection, lossless `compactJSONData()`, and zero-reparse subtree `Codable` decoding (**up to 2.10 GB/s** parse-only, **2.04 GB/s** sparse access).

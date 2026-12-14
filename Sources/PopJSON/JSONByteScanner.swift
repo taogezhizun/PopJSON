@@ -5,7 +5,6 @@ import Glibc
 #elseif canImport(Musl)
 import Musl
 #endif
-import Foundation
 
 /// Shared low-level UTF-8, SWAR ASCII, RFC 8259 escape/number validation, and
 /// exact IEEE-754 float finalization primitives used by `DirectJSONParser` and

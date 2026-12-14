@@ -1,5 +1,3 @@
-import Foundation
-
 /// JSON-compatible value for arbitrary JSON payloads.
 public enum JSONValue: Sendable, Codable, Equatable, Hashable {
     case string(String)

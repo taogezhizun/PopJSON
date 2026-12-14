@@ -5,7 +5,11 @@ import Glibc
 #elseif canImport(Musl)
 import Musl
 #endif
-import Foundation
+#if canImport(FoundationEssentials)
+public import FoundationEssentials
+#else
+public import Foundation
+#endif
 
 /// High-performance, pure-Swift `Codable` JSON decoder powered by a single-pass
 /// flat UTF-8 tape, 16-bit per-object key bloom filters, sequential-hint inline
