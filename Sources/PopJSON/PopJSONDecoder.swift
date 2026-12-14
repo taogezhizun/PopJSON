@@ -410,6 +410,123 @@ public struct PopJSONDecoder: Sendable {
             return try decoder.unbox(type, at: 0)
         }
     }
+
+    internal func decode<T: Decodable>(
+        _ type: T.Type,
+        fromPrebuiltTape bytes: UnsafePointer<UInt8>,
+        byteCount: Int,
+        entries: UnsafeMutablePointer<TapeEntry>,
+        entryCount: Int,
+        rootIndex: Int
+    ) throws -> T {
+        if rareOptions != nil {
+            return try decodePrebuiltWithRareOptions(
+                type,
+                bytes: bytes,
+                byteCount: byteCount,
+                entries: entries,
+                entryCount: entryCount,
+                rootIndex: rootIndex
+            )
+        }
+        return try Self.decodePrebuiltCore(
+            type,
+            bytes: bytes,
+            byteCount: byteCount,
+            entries: entries,
+            entryCount: entryCount,
+            rootIndex: rootIndex,
+            rarePtr: nil,
+            convertedMaps: nil,
+            activeOptionFlags: [],
+            fastDateTag: fastDateTag,
+            fastDataTag: fastDataTag,
+            maxDepth: maxDepth
+        )
+    }
+
+    @inline(never)
+    private func decodePrebuiltWithRareOptions<T: Decodable>(
+        _ type: T.Type,
+        bytes: UnsafePointer<UInt8>,
+        byteCount: Int,
+        entries: UnsafeMutablePointer<TapeEntry>,
+        entryCount: Int,
+        rootIndex: Int
+    ) throws -> T {
+        let rare = rareOptions
+        let flags = optionFlags
+        let fDate = fastDateTag
+        let fData = fastDataTag
+        let depthLimit = maxDepth
+        return try withExtendedLifetime(rare) {
+            let rarePtr: UnsafeRawPointer? = rare.map { UnsafeRawPointer(Unmanaged.passUnretained($0).toOpaque()) }
+            var convertedMaps: [ConvertedKeyMap] = []
+            return try withUnsafeMutablePointer(to: &convertedMaps) { mapsPtr in
+                try Self.decodePrebuiltCore(
+                    type,
+                    bytes: bytes,
+                    byteCount: byteCount,
+                    entries: entries,
+                    entryCount: entryCount,
+                    rootIndex: rootIndex,
+                    rarePtr: rarePtr,
+                    convertedMaps: flags.contains(.keyStrategy) ? mapsPtr : nil,
+                    activeOptionFlags: flags,
+                    fastDateTag: fDate,
+                    fastDataTag: fData,
+                    maxDepth: depthLimit
+                )
+            }
+        }
+    }
+
+    private static func decodePrebuiltCore<T: Decodable>(
+        _ type: T.Type,
+        bytes: UnsafePointer<UInt8>,
+        byteCount: Int,
+        entries: UnsafeMutablePointer<TapeEntry>,
+        entryCount: Int,
+        rootIndex: Int,
+        rarePtr: UnsafeRawPointer?,
+        convertedMaps: UnsafeMutablePointer<[ConvertedKeyMap]>?,
+        activeOptionFlags: DecoderOptionFlags,
+        fastDateTag: FastDateStrategyTag,
+        fastDataTag: FastDataStrategyTag,
+        maxDepth: Int
+    ) throws -> T {
+        try withUnsafeTemporaryAllocation(of: KeyedLookupSlot.self, capacity: JSONTape.inlineSlotCount) { slotsBuf in
+            let slotsPtr = slotsBuf.baseAddress!
+            return try withUnsafeTemporaryAllocation(of: PathNode.self, capacity: JSONTape.inlinePathNodeCount) { pathBuf in
+                let pathPtr = pathBuf.baseAddress!
+                var tape = JSONTape(
+                    base: bytes,
+                    byteCount: byteCount,
+                    entries: entries,
+                    entryCount: entryCount,
+                    ownsEntries: false,
+                    inlineSlots: slotsPtr,
+                    inlinePathNodes: pathPtr,
+                    rareOptions: rarePtr,
+                    convertedMaps: convertedMaps,
+                    optionFlags: activeOptionFlags,
+                    fastDateTag: fastDateTag,
+                    fastDataTag: fastDataTag,
+                    maxDepth: maxDepth
+                )
+                defer { tape.deallocate() }
+                return try withUnsafeMutablePointer(to: &tape) { tapePtr in
+                    let decoder = PopTapeDecoder(
+                        tape: tapePtr,
+                        index: rootIndex,
+                        depth: 0,
+                        pathNode: -1
+                    )
+                    return try decoder.unbox(type, at: rootIndex)
+                }
+            }
+        }
+    }
 }
 
 private struct ConvertedKeyEntry {
@@ -421,76 +538,6 @@ private struct ConvertedKeyEntry {
 private struct ConvertedKeyMap {
     var entries: [ConvertedKeyEntry]
     var indexByKey: [String: Int]
-}
-
-// MARK: - Compact 12-Byte Tape Entry
-
-private enum TapeTag: UInt8 {
-    case null = 0
-    case boolFalse = 1
-    case boolTrue = 2
-    case number = 3
-    case string = 4
-    case array = 5
-    case object = 6
-}
-
-/// Compact 12-byte tape token (4-byte aligned, zero padding).
-/// - `.string`: `flags` bit 0 = hasEscapes, `aux` = firstByte | (lastByte << 8), `a` = start, `b` = length.
-/// - `.number`: `flags` bit 0 = isFloat, `a` = start, `b` = length.
-/// - `.object`: `aux` = 16-bit key bloom filter (`0xFFFF` if any escaped key), `a` = memberCount, `b` = endIndex.
-/// - `.array`: `a` = elementCount, `b` = endIndex.
-private struct TapeEntry {
-    var tag: TapeTag
-    var flags: UInt8
-    var aux: UInt16
-    var a: Int32
-    var b: Int32
-}
-
-@inline(__always)
-private func keyBloomBit(length: Int, first: UInt8, last: UInt8) -> UInt16 {
-    let h = (length &* 7) ^ Int(first) ^ (Int(last) &<< 2)
-    return UInt16(1) &<< (h & 15)
-}
-
-@inline(__always)
-private func fastBytesEqual(_ lhs: UnsafePointer<UInt8>, _ rhs: UnsafePointer<UInt8>, count: Int) -> Bool {
-    if count <= 2 {
-        // First & last bytes already matched via `aux`.
-        return true
-    }
-    if count == 3 {
-        return lhs[1] == rhs[1]
-    }
-    if count <= 8 {
-        let lp = UnsafeRawPointer(lhs)
-        let rp = UnsafeRawPointer(rhs)
-        let tail = count &- 4
-        return lp.loadUnaligned(as: UInt32.self) == rp.loadUnaligned(as: UInt32.self)
-            && lp.advanced(by: tail).loadUnaligned(as: UInt32.self) == rp.advanced(by: tail).loadUnaligned(as: UInt32.self)
-    }
-    if count <= 16 {
-        let lp = UnsafeRawPointer(lhs)
-        let rp = UnsafeRawPointer(rhs)
-        let tail = count &- 8
-        return lp.loadUnaligned(as: UInt64.self) == rp.loadUnaligned(as: UInt64.self)
-            && lp.advanced(by: tail).loadUnaligned(as: UInt64.self) == rp.advanced(by: tail).loadUnaligned(as: UInt64.self)
-    }
-    return memcmp(lhs, rhs, count) == 0
-}
-
-@inline(__always)
-private func hashUTF8Bytes(_ ptr: UnsafePointer<UInt8>?, count: Int) -> UInt64 {
-    var h: UInt64 = 0xCBF2_9CE4_8422_2325
-    guard let ptr, count > 0 else { return h }
-    var i = 0
-    while i < count {
-        h ^= UInt64(ptr[i])
-        h &*= 0x0000_0100_0000_01B3
-        i &+= 1
-    }
-    return h ^ (h &>> 33)
 }
 
 // MARK: - Stack-Hosted Raw Backing Tape (Zero ARC / Zero Exclusivity / Zero Bounds Checks)
@@ -768,18 +815,7 @@ private struct JSONTape {
     private func decodeStringNonMutating(at index: Int) -> String {
         let entry = entries[index]
         guard entry.tag == .string else { return "" }
-        let start = Int(entry.a)
-        let len = Int(entry.b)
-        if len == 0 { return "" }
-        if entry.flags == 0 {
-            return String(
-                decoding: UnsafeBufferPointer(start: base.advanced(by: start), count: len),
-                as: UTF8.self
-            )
-        }
-        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: len) { buf in
-            decodeEscapedStringInto(dst: buf.baseAddress!, start: start, length: len)
-        }
+        return TapeReader.decodeString(base: base, entry: entry)
     }
 
     @inline(__always)
@@ -1026,13 +1062,7 @@ private struct JSONTape {
         endIndex: Int,
         memberCount: Int
     ) {
-        var tableSize = 32
-        let minSlots = max(32, memberCount &* 2)
-        while tableSize < minSlots {
-            let (doubled, ov) = tableSize.multipliedReportingOverflow(by: 2)
-            if ov { fatalError("JSONTape key table size overflow") }
-            tableSize = doubled
-        }
+        let tableSize = TapeReader.computeKeyTableSize(memberCount: memberCount, minimum: 32)
         let (byteSize, ov) = tableSize.multipliedReportingOverflow(by: MemoryLayout<Int32>.stride)
         guard !ov else { fatalError("JSONTape key table size overflow") }
 
@@ -1053,54 +1083,14 @@ private struct JSONTape {
         }
         memset(table, 0xFF, byteSize)
         let mask = tableSize &- 1
-        var hadDuplicates = false
-
-        var cur = objectIndex &+ 1
-        while cur < endIndex {
-            let entry = entries[cur]
-            if entry.flags == 0 {
-                let len = Int(entry.b)
-                let ptr = len > 0 ? base.advanced(by: Int(entry.a)) : nil
-                let hash = hashUTF8Bytes(ptr, count: len)
-                var bucket = Int(truncatingIfNeeded: hash) & mask
-                while true {
-                    let existing = Int(table[bucket])
-                    if existing < 0 {
-                        table[bucket] = Int32(cur)
-                        break
-                    }
-                    if keyEquals(at: existing, utf8Base: ptr, length: len, length32: entry.b, aux: entry.aux) {
-                        hadDuplicates = true
-                        break
-                    }
-                    bucket = (bucket &+ 1) & mask
-                }
-            } else {
-                var decoded = decodeEscapedString(start: Int(entry.a), length: Int(entry.b))
-                decoded.withUTF8 { utf8 in
-                    let len = utf8.count
-                    let first: UInt8 = len > 0 ? utf8[0] : 0
-                    let last: UInt8 = len > 0 ? utf8[len &- 1] : 0
-                    let aux = len > 0 ? (UInt16(first) | (UInt16(last) &<< 8)) : 0
-                    let len32 = Int32(len)
-                    let utf8Base = utf8.baseAddress
-                    var bucket = Int(truncatingIfNeeded: hashUTF8Bytes(utf8Base, count: len)) & mask
-                    while true {
-                        let existing = Int(table[bucket])
-                        if existing < 0 {
-                            table[bucket] = Int32(cur)
-                            break
-                        }
-                        if keyEquals(at: existing, utf8Base: utf8Base, length: len, length32: len32, aux: aux) {
-                            hadDuplicates = true
-                            break
-                        }
-                        bucket = (bucket &+ 1) & mask
-                    }
-                }
-            }
-            cur = nextIndex(after: cur &+ 1)
-        }
+        let hadDuplicates = TapeReader.populateKeyTable(
+            base: base,
+            entries: entries,
+            objectIndex: objectIndex,
+            endIndex: endIndex,
+            buckets: table,
+            mask: mask
+        )
         slotPtr.pointee.keyTableMask = mask
         slotPtr.pointee.hasDuplicates = hadDuplicates
         slotPtr.pointee.tableBuilt = true
@@ -1108,11 +1098,7 @@ private struct JSONTape {
 
     @inline(__always)
     func nextIndex(after index: Int) -> Int {
-        let entry = entries[index]
-        if entry.tag == .array || entry.tag == .object {
-            return Int(entry.b)
-        }
-        return index &+ 1
+        TapeReader.nextIndex(entries: entries, after: index)
     }
 
     // MARK: - Scalar Decoders from Tape
@@ -1217,45 +1203,21 @@ private struct JSONTape {
     }
 
     @inline(__always)
-    mutating func keyEquals(
+    func keyEquals(
         at keyIndex: Int,
         utf8Base: UnsafePointer<UInt8>?,
         length: Int,
         length32: Int32,
         aux: UInt16
     ) -> Bool {
-        let entry = entries[keyIndex]
-        if entry.flags == 0 {
-            guard entry.b == length32 && entry.aux == aux else { return false }
-            if length <= 2 { return true }
-            return fastBytesEqual(base.advanced(by: Int(entry.a)), utf8Base!, count: length)
-        }
-        var copy = decodeEscapedString(start: Int(entry.a), length: Int(entry.b))
-        return copy.withUTF8 { dUTF8 in
-            dUTF8.count == length
-                && (length == 0 || memcmp(dUTF8.baseAddress!, utf8Base!, length) == 0)
-        }
-    }
-
-    @inline(__always)
-    private func finishInt64(
-        isNeg: Bool,
-        mag: UInt64,
-        expectedType: Any.Type,
-        index: Int,
-        pathNode: Int32,
-        leafStep: RawPathStep
-    ) throws -> Int64 {
-        if isNeg {
-            if mag == 0 { return 0 }
-            if mag <= UInt64(Int64.max) { return -Int64(mag) }
-            if mag == UInt64(Int64.max) &+ 1 { return Int64.min }
-            throw numberDataCorrupted(expectedType, at: index, pathNode: pathNode, leafStep: leafStep)
-        }
-        guard mag <= UInt64(Int64.max) else {
-            throw numberDataCorrupted(expectedType, at: index, pathNode: pathNode, leafStep: leafStep)
-        }
-        return Int64(mag)
+        TapeReader.stringEquals(
+            base: base,
+            entry: entries[keyIndex],
+            utf8Base: utf8Base,
+            length: length,
+            length32: length32,
+            aux: aux
+        )
     }
 
     @inline(__always)
@@ -1269,35 +1231,10 @@ private struct JSONTape {
         guard entry.tag == .number else {
             throw scalarError(expectedType, at: index, pathNode: pathNode, leafStep: leafStep)
         }
-        if entry.flags != 0 {
-            let start = Int(entry.a)
-            let end = start &+ Int(entry.b)
-            guard let (isNeg, mag) = JSONByteScanner.parseExactDecimalMagnitude(bytes: base, start: start, end: end) else {
-                throw numberDataCorrupted(expectedType, at: index, pathNode: pathNode, leafStep: leafStep)
-            }
-            return try finishInt64(isNeg: isNeg, mag: mag, expectedType: expectedType, index: index, pathNode: pathNode, leafStep: leafStep)
+        guard let value = TapeReader.parseInt64(base: base, entry: entry) else {
+            throw numberDataCorrupted(expectedType, at: index, pathNode: pathNode, leafStep: leafStep)
         }
-        var p = Int(entry.a)
-        let end = p &+ Int(entry.b)
-        let isNeg: Bool
-        if base[p] == 0x2D {
-            isNeg = true
-            p &+= 1
-        } else {
-            isNeg = false
-        }
-        var mag: UInt64 = 0
-        var digits = 0
-        while p < end {
-            let d = base[p] &- 0x30
-            guard digits < 19 else {
-                throw numberDataCorrupted(expectedType, at: index, pathNode: pathNode, leafStep: leafStep)
-            }
-            mag = mag &* 10 &+ UInt64(d)
-            digits &+= 1
-            p &+= 1
-        }
-        return try finishInt64(isNeg: isNeg, mag: mag, expectedType: expectedType, index: index, pathNode: pathNode, leafStep: leafStep)
+        return value
     }
 
     @inline(__always)
@@ -1339,41 +1276,10 @@ private struct JSONTape {
         guard entry.tag == .number else {
             throw scalarError(expectedType, at: index, pathNode: pathNode, leafStep: leafStep)
         }
-        if entry.flags != 0 {
-            let start = Int(entry.a)
-            let end = start &+ Int(entry.b)
-            guard let (isNeg, mag) = JSONByteScanner.parseExactDecimalMagnitude(bytes: base, start: start, end: end) else {
-                throw numberDataCorrupted(expectedType, at: index, pathNode: pathNode, leafStep: leafStep)
-            }
-            if isNeg && mag != 0 {
-                throw numberDataCorrupted(expectedType, at: index, pathNode: pathNode, leafStep: leafStep)
-            }
-            return mag
-        }
-        var p = Int(entry.a)
-        let end = p &+ Int(entry.b)
-        let isNeg: Bool
-        if base[p] == 0x2D {
-            isNeg = true
-            p &+= 1
-        } else {
-            isNeg = false
-        }
-        var mag: UInt64 = 0
-        while p < end {
-            let d = UInt64(base[p] &- 0x30)
-            let (m1, o1) = mag.multipliedReportingOverflow(by: 10)
-            let (m2, o2) = m1.addingReportingOverflow(d)
-            if o1 || o2 {
-                throw numberDataCorrupted(expectedType, at: index, pathNode: pathNode, leafStep: leafStep)
-            }
-            mag = m2
-            p &+= 1
-        }
-        if isNeg && mag != 0 {
+        guard let value = TapeReader.parseUInt64(base: base, entry: entry) else {
             throw numberDataCorrupted(expectedType, at: index, pathNode: pathNode, leafStep: leafStep)
         }
-        return mag
+        return value
     }
 
     @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
@@ -1387,46 +1293,10 @@ private struct JSONTape {
         guard entry.tag == .number else {
             throw scalarError(Int128.self, at: index, pathNode: pathNode, leafStep: leafStep)
         }
-        let isNeg: Bool
-        var mag: UInt128 = 0
-        if entry.flags != 0 {
-            let start = Int(entry.a)
-            let end = start &+ Int(entry.b)
-            guard let parsed = JSONByteScanner.parseExactDecimalMagnitude128(bytes: base, start: start, end: end) else {
-                throw numberDataCorrupted(Int128.self, at: index, pathNode: pathNode, leafStep: leafStep)
-            }
-            isNeg = parsed.isNegative
-            mag = parsed.magnitude
-        } else {
-            var p = Int(entry.a)
-            let end = p &+ Int(entry.b)
-            if base[p] == 0x2D {
-                isNeg = true
-                p &+= 1
-            } else {
-                isNeg = false
-            }
-            while p < end {
-                let d = UInt128(base[p] &- 0x30)
-                let (m1, o1) = mag.multipliedReportingOverflow(by: 10)
-                let (m2, o2) = m1.addingReportingOverflow(d)
-                if o1 || o2 {
-                    throw numberDataCorrupted(Int128.self, at: index, pathNode: pathNode, leafStep: leafStep)
-                }
-                mag = m2
-                p &+= 1
-            }
-        }
-        if isNeg {
-            if mag == 0 { return 0 }
-            if mag <= UInt128(Int128.max) { return -Int128(mag) }
-            if mag == UInt128(Int128.max) &+ 1 { return Int128.min }
+        guard let value = TapeReader.parseInt128(base: base, entry: entry) else {
             throw numberDataCorrupted(Int128.self, at: index, pathNode: pathNode, leafStep: leafStep)
         }
-        guard mag <= UInt128(Int128.max) else {
-            throw numberDataCorrupted(Int128.self, at: index, pathNode: pathNode, leafStep: leafStep)
-        }
-        return Int128(mag)
+        return value
     }
 
     @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
@@ -1440,138 +1310,10 @@ private struct JSONTape {
         guard entry.tag == .number else {
             throw scalarError(UInt128.self, at: index, pathNode: pathNode, leafStep: leafStep)
         }
-        let isNeg: Bool
-        var mag: UInt128 = 0
-        if entry.flags != 0 {
-            let start = Int(entry.a)
-            let end = start &+ Int(entry.b)
-            guard let parsed = JSONByteScanner.parseExactDecimalMagnitude128(bytes: base, start: start, end: end) else {
-                throw numberDataCorrupted(UInt128.self, at: index, pathNode: pathNode, leafStep: leafStep)
-            }
-            isNeg = parsed.isNegative
-            mag = parsed.magnitude
-        } else {
-            var p = Int(entry.a)
-            let end = p &+ Int(entry.b)
-            if base[p] == 0x2D {
-                isNeg = true
-                p &+= 1
-            } else {
-                isNeg = false
-            }
-            while p < end {
-                let d = UInt128(base[p] &- 0x30)
-                let (m1, o1) = mag.multipliedReportingOverflow(by: 10)
-                let (m2, o2) = m1.addingReportingOverflow(d)
-                if o1 || o2 {
-                    throw numberDataCorrupted(UInt128.self, at: index, pathNode: pathNode, leafStep: leafStep)
-                }
-                mag = m2
-                p &+= 1
-            }
-        }
-        if isNeg && mag != 0 {
+        guard let value = TapeReader.parseUInt128(base: base, entry: entry) else {
             throw numberDataCorrupted(UInt128.self, at: index, pathNode: pathNode, leafStep: leafStep)
         }
-        return mag
-    }
-
-    private struct ScannedDecimal {
-        let start: Int
-        let end: Int
-        let mantissa: UInt64
-        let sigDigits: Int
-        let exp10: Int
-        let isNegative: Bool
-        let truncated: Bool
-        let expOverflowed: Bool
-    }
-
-    @inline(__always)
-    private func scanDecimalComponents(
-        entry: TapeEntry
-    ) -> ScannedDecimal {
-        let start = Int(entry.a)
-        let end = start &+ Int(entry.b)
-        var p = start
-        let isNegative: Bool
-        if base[p] == 0x2D {
-            isNegative = true
-            p &+= 1
-        } else {
-            isNegative = false
-        }
-
-        var mantissa: UInt64 = 0
-        var sigDigits = 0
-        var exp10 = 0
-        var truncated = false
-
-        while p < end {
-            let d = base[p] &- 0x30
-            if d > 9 { break }
-            if mantissa == 0 && d == 0 {
-                // leading zero
-            } else if sigDigits < 19 {
-                mantissa = mantissa &* 10 &+ UInt64(d)
-                sigDigits &+= 1
-            } else {
-                if d != 0 { truncated = true }
-                exp10 &+= 1
-            }
-            p &+= 1
-        }
-
-        if p < end, base[p] == 0x2E {
-            p &+= 1
-            while p < end {
-                let d = base[p] &- 0x30
-                if d > 9 { break }
-                if mantissa == 0 && d == 0 {
-                    exp10 &-= 1
-                } else if sigDigits < 19 {
-                    mantissa = mantissa &* 10 &+ UInt64(d)
-                    sigDigits &+= 1
-                    exp10 &-= 1
-                } else if d != 0 {
-                    truncated = true
-                }
-                p &+= 1
-            }
-        }
-
-        var expOverflowed = false
-        if p < end, base[p] == 0x65 || base[p] == 0x45 {
-            p &+= 1
-            var expNeg = false
-            if p < end {
-                if base[p] == 0x2D { expNeg = true; p &+= 1 }
-                else if base[p] == 0x2B { p &+= 1 }
-            }
-            var parsedExp = 0
-            while p < end {
-                let d = base[p] &- 0x30
-                if parsedExp < 100_000_000 {
-                    parsedExp = parsedExp &* 10 &+ Int(d)
-                } else {
-                    expOverflowed = true
-                }
-                p &+= 1
-            }
-            let (combined, ov) = exp10.addingReportingOverflow(expNeg ? -parsedExp : parsedExp)
-            if ov { expOverflowed = true } else { exp10 = combined }
-        }
-
-        return ScannedDecimal(
-            start: start,
-            end: end,
-            mantissa: mantissa,
-            sigDigits: sigDigits,
-            exp10: exp10,
-            isNegative: isNegative,
-            truncated: truncated,
-            expOverflowed: expOverflowed
-        )
+        return value
     }
 
     @inline(never)
@@ -1616,22 +1358,10 @@ private struct JSONTape {
         guard entry.tag == .number else {
             return try decodeNonNumberFloat(at: index, pathNode: pathNode, leafStep: leafStep)
         }
-        let dec = scanDecimalComponents(entry: entry)
-        do {
-            return try JSONByteScanner.finalizeFloat(
-                bytes: base,
-                start: dec.start,
-                end: dec.end,
-                mantissa: dec.mantissa,
-                sigDigits: dec.sigDigits,
-                exp10: dec.exp10,
-                isNegative: dec.isNegative,
-                truncated: dec.truncated,
-                expOverflowed: dec.expOverflowed
-            )
-        } catch {
+        guard let value = TapeReader.parseFloat(base: base, entry: entry) else {
             throw numberDataCorrupted(Float.self, at: index, pathNode: pathNode, leafStep: leafStep)
         }
+        return value
     }
 
     @inline(__always)
@@ -1644,22 +1374,10 @@ private struct JSONTape {
         guard entry.tag == .number else {
             return try decodeNonNumberDouble(at: index, pathNode: pathNode, leafStep: leafStep)
         }
-        let dec = scanDecimalComponents(entry: entry)
-        do {
-            return try JSONByteScanner.finalizeDouble(
-                bytes: base,
-                start: dec.start,
-                end: dec.end,
-                mantissa: dec.mantissa,
-                sigDigits: dec.sigDigits,
-                exp10: dec.exp10,
-                isNegative: dec.isNegative,
-                truncated: dec.truncated,
-                expOverflowed: dec.expOverflowed
-            )
-        } catch {
+        guard let value = TapeReader.parseDouble(base: base, entry: entry) else {
             throw numberDataCorrupted(Double.self, at: index, pathNode: pathNode, leafStep: leafStep)
         }
+        return value
     }
 
     mutating func decodeJSONValue(at index: Int) throws -> JSONValue {
@@ -1761,277 +1479,6 @@ private struct JSONTape {
             fastDataTag: fastDataTag,
             maxDepth: maxDepth
         )
-    }
-}
-
-private struct TapeBuilder {
-    let bytes: UnsafePointer<UInt8>
-    let count: Int
-    let maxDepth: Int
-    var cursor: Int = 0
-    var entries: UnsafeMutablePointer<TapeEntry>
-    var entryCount: Int = 0
-    var entryCapacity: Int
-    var ownsEntries: Bool
-
-    init(
-        bytes: UnsafePointer<UInt8>,
-        count: Int,
-        maxDepth: Int,
-        entries: UnsafeMutablePointer<TapeEntry>,
-        entryCapacity: Int,
-        ownsEntries: Bool
-    ) {
-        self.bytes = bytes
-        self.count = count
-        self.maxDepth = maxDepth
-        self.entries = entries
-        self.entryCapacity = entryCapacity
-        self.ownsEntries = ownsEntries
-    }
-
-    @inline(__always)
-    mutating func append(_ entry: TapeEntry) {
-        if entryCount == entryCapacity {
-            grow()
-        }
-        entries[entryCount] = entry
-        entryCount &+= 1
-    }
-
-    @inline(never)
-    mutating func grow() {
-        let newCap = JSONByteScanner.grownCapacity(current: entryCapacity, minCapacity: entryCapacity &+ 1, floor: 32)
-        let (byteSize, overflow) = newCap.multipliedReportingOverflow(by: MemoryLayout<TapeEntry>.stride)
-        guard !overflow else {
-            fatalError("TapeBuilder capacity overflow")
-        }
-        if ownsEntries {
-            guard let raw = realloc(entries, byteSize) else {
-                fatalError("TapeBuilder reallocation failed")
-            }
-            entries = raw.assumingMemoryBound(to: TapeEntry.self)
-        } else {
-            guard let raw = malloc(byteSize) else {
-                fatalError("TapeBuilder allocation failed")
-            }
-            memcpy(raw, entries, entryCount &* MemoryLayout<TapeEntry>.stride)
-            entries = raw.assumingMemoryBound(to: TapeEntry.self)
-            ownsEntries = true
-        }
-        entryCapacity = newCap
-    }
-
-    @inline(__always)
-    mutating func skipWhitespace() {
-        while cursor < count {
-            let b = bytes[cursor]
-            if b == 0x20 || b == 0x0A || b == 0x0D || b == 0x09 {
-                cursor &+= 1
-            } else {
-                return
-            }
-        }
-    }
-
-    mutating func scanValue(depth: Int) throws {
-        guard depth <= maxDepth else {
-            throw DirectJSONError.depthLimitExceeded
-        }
-        guard cursor < count else {
-            throw DirectJSONError.unexpectedEndOfInput
-        }
-        switch bytes[cursor] {
-        case 0x22: // '"'
-            try scanString()
-        case 0x7B: // '{'
-            try scanObject(depth: depth)
-        case 0x5B: // '['
-            try scanArray(depth: depth)
-        case 0x74: // 't'
-            guard cursor &+ 3 < count,
-                  bytes[cursor &+ 1] == 0x72,
-                  bytes[cursor &+ 2] == 0x75,
-                  bytes[cursor &+ 3] == 0x65 else {
-                throw DirectJSONError.invalidLiteral(offset: cursor)
-            }
-            cursor &+= 4
-            append(TapeEntry(tag: .boolTrue, flags: 0, aux: 0, a: 0, b: 0))
-        case 0x66: // 'f'
-            guard cursor &+ 4 < count,
-                  bytes[cursor &+ 1] == 0x61,
-                  bytes[cursor &+ 2] == 0x6C,
-                  bytes[cursor &+ 3] == 0x73,
-                  bytes[cursor &+ 4] == 0x65 else {
-                throw DirectJSONError.invalidLiteral(offset: cursor)
-            }
-            cursor &+= 5
-            append(TapeEntry(tag: .boolFalse, flags: 0, aux: 0, a: 0, b: 0))
-        case 0x6E: // 'n'
-            guard cursor &+ 3 < count,
-                  bytes[cursor &+ 1] == 0x75,
-                  bytes[cursor &+ 2] == 0x6C,
-                  bytes[cursor &+ 3] == 0x6C else {
-                throw DirectJSONError.invalidLiteral(offset: cursor)
-            }
-            cursor &+= 4
-            append(TapeEntry(tag: .null, flags: 0, aux: 0, a: 0, b: 0))
-        case 0x2D, 0x30...0x39:
-            try scanNumber()
-        default:
-            throw DirectJSONError.unexpectedByte(offset: cursor)
-        }
-    }
-
-    mutating func scanObject(depth: Int) throws {
-        let nextDepth = depth &+ 1
-        guard nextDepth <= maxDepth else {
-            throw DirectJSONError.depthLimitExceeded
-        }
-        let headerIdx = entryCount
-        append(TapeEntry(tag: .object, flags: 0, aux: 0, a: 0, b: 0))
-        cursor &+= 1 // '{'
-        skipWhitespace()
-        guard cursor < count else { throw DirectJSONError.unexpectedEndOfInput }
-        if bytes[cursor] == 0x7D {
-            cursor &+= 1
-            entries[headerIdx].b = Int32(entryCount)
-            return
-        }
-        var members: Int32 = 0
-        var bloom: UInt16 = 0
-        while true {
-            guard cursor < count, bytes[cursor] == 0x22 else {
-                throw DirectJSONError.unexpectedByte(offset: cursor)
-            }
-            let keyIdx = entryCount
-            try scanString()
-            let keyEntry = entries[keyIdx]
-            if keyEntry.flags == 0 {
-                let first = UInt8(truncatingIfNeeded: keyEntry.aux)
-                let last = UInt8(truncatingIfNeeded: keyEntry.aux >> 8)
-                bloom |= keyBloomBit(length: Int(keyEntry.b), first: first, last: last)
-            } else {
-                bloom = 0xFFFF
-            }
-            skipWhitespace()
-            guard cursor < count else { throw DirectJSONError.unexpectedEndOfInput }
-            guard bytes[cursor] == 0x3A else { throw DirectJSONError.unexpectedByte(offset: cursor) }
-            cursor &+= 1
-            skipWhitespace()
-            try scanValue(depth: nextDepth)
-            members &+= 1
-            skipWhitespace()
-            guard cursor < count else { throw DirectJSONError.unexpectedEndOfInput }
-            let delim = bytes[cursor]
-            if delim == 0x2C {
-                cursor &+= 1
-                skipWhitespace()
-                continue
-            }
-            if delim == 0x7D {
-                cursor &+= 1
-                entries[headerIdx].aux = bloom
-                entries[headerIdx].a = members
-                entries[headerIdx].b = Int32(entryCount)
-                return
-            }
-            throw DirectJSONError.unexpectedByte(offset: cursor)
-        }
-    }
-
-    mutating func scanArray(depth: Int) throws {
-        let nextDepth = depth &+ 1
-        guard nextDepth <= maxDepth else {
-            throw DirectJSONError.depthLimitExceeded
-        }
-        let headerIdx = entryCount
-        append(TapeEntry(tag: .array, flags: 0, aux: 0, a: 0, b: 0))
-        cursor &+= 1 // '['
-        skipWhitespace()
-        guard cursor < count else { throw DirectJSONError.unexpectedEndOfInput }
-        if bytes[cursor] == 0x5D {
-            cursor &+= 1
-            entries[headerIdx].b = Int32(entryCount)
-            return
-        }
-        var elems: Int32 = 0
-        while true {
-            try scanValue(depth: nextDepth)
-            elems &+= 1
-            skipWhitespace()
-            guard cursor < count else { throw DirectJSONError.unexpectedEndOfInput }
-            let delim = bytes[cursor]
-            if delim == 0x2C {
-                cursor &+= 1
-                skipWhitespace()
-                continue
-            }
-            if delim == 0x5D {
-                cursor &+= 1
-                entries[headerIdx].a = elems
-                entries[headerIdx].b = Int32(entryCount)
-                return
-            }
-            throw DirectJSONError.unexpectedByte(offset: cursor)
-        }
-    }
-
-    @inline(__always)
-    mutating func skipPlainASCII8() {
-        JSONByteScanner.skipPlainASCII8(bytes: bytes, count: count, cursor: &cursor)
-    }
-
-    mutating func scanString() throws {
-        cursor &+= 1 // '"'
-        let contentStart = cursor
-        var hasEscapes: UInt8 = 0
-        while cursor < count {
-            skipPlainASCII8()
-            while cursor < count {
-                let b = bytes[cursor]
-                if b == 0x22 {
-                    let len = cursor &- contentStart
-                    let aux: UInt16 = len > 0
-                        ? (UInt16(bytes[contentStart]) | (UInt16(bytes[cursor &- 1]) &<< 8))
-                        : 0
-                    cursor &+= 1
-                    append(TapeEntry(tag: .string, flags: hasEscapes, aux: aux, a: Int32(contentStart), b: Int32(len)))
-                    return
-                }
-                if b == 0x5C {
-                    hasEscapes = 1
-                    try validateEscape()
-                    break
-                }
-                if b < 0x20 {
-                    throw DirectJSONError.unescapedControlCharacter(offset: cursor)
-                }
-                if b >= 0x80 {
-                    try validateUTF8Run()
-                    if cursor < count && bytes[cursor] == 0x22 {
-                        continue
-                    }
-                    break
-                }
-                cursor &+= 1
-            }
-        }
-        throw DirectJSONError.unexpectedEndOfInput
-    }
-
-    mutating func validateEscape() throws {
-        try JSONByteScanner.validateEscape(bytes: bytes, count: count, cursor: &cursor)
-    }
-
-    mutating func validateUTF8Run() throws {
-        try JSONByteScanner.validateUTF8Run(bytes: bytes, count: count, cursor: &cursor)
-    }
-
-    mutating func scanNumber() throws {
-        let start = cursor
-        let isFloat = try JSONByteScanner.scanNumber(bytes: bytes, count: count, cursor: &cursor)
-        append(TapeEntry(tag: .number, flags: isFloat ? 1 : 0, aux: 0, a: Int32(start), b: Int32(cursor &- start)))
     }
 }
 
@@ -2381,11 +1828,11 @@ private struct PopTapeDecoder: Decoder {
     @inline(never)
     private func decodeDecimal(at idx: Int) throws -> Decimal {
         let entry = tape.pointee.entries[idx]
-        let str = String(
-            decoding: UnsafeBufferPointer(start: tape.pointee.base.advanced(by: Int(entry.a)), count: Int(entry.b)),
-            as: UTF8.self
-        )
-        guard let dec = Decimal(string: str, locale: Locale(identifier: "en_US_POSIX")), !dec.isNaN else {
+        guard let dec = TapeReader.parseDecimal(base: tape.pointee.base, entry: entry) else {
+            let str = String(
+                decoding: UnsafeBufferPointer(start: tape.pointee.base.advanced(by: Int(entry.a)), count: Int(entry.b)),
+                as: UTF8.self
+            )
             throw DecodingError.dataCorrupted(
                 .init(codingPath: codingPath, debugDescription: "Invalid Decimal number <\(str)>")
             )
@@ -2587,24 +2034,24 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
             }
         }
 
-        let table = slot.pointee.keyTable!
-        let mask = slot.pointee.keyTableMask
-        var bucket = Int(truncatingIfNeeded: hashUTF8Bytes(utf8Base, count: len)) & mask
-        while true {
-            let keyIdx = Int(table[bucket])
-            if keyIdx < 0 {
-                return nil
-            }
-            if tape.pointee.keyEquals(at: keyIdx, utf8Base: utf8Base, length: len, length32: len32, aux: aux) {
-                let valIdx = keyIdx &+ 1
-                if !slot.pointee.hasDuplicates {
-                    let next = tape.pointee.nextIndex(after: valIdx)
-                    slot.pointee.hint = next < endIndex ? next : firstKeyIdx
-                }
-                return valIdx
-            }
-            bucket = (bucket &+ 1) & mask
+        guard let keyIdx = TapeReader.probeKeyTable(
+            base: tape.pointee.base,
+            entries: tape.pointee.entries,
+            buckets: slot.pointee.keyTable!,
+            mask: slot.pointee.keyTableMask,
+            utf8Base: utf8Base,
+            length: len,
+            length32: len32,
+            aux: aux
+        ) else {
+            return nil
         }
+        let valIdx = keyIdx &+ 1
+        if !slot.pointee.hasDuplicates {
+            let next = tape.pointee.nextIndex(after: valIdx)
+            slot.pointee.hint = next < endIndex ? next : firstKeyIdx
+        }
+        return valIdx
     }
 
     @inline(__always)
@@ -2614,15 +2061,14 @@ private struct PopTapeKeyedDecodingContainer<Key: CodingKey>: KeyedDecodingConta
         var keyCopy = key
         return keyCopy.withUTF8 { utf8 in
             let len = utf8.count
-            let first: UInt8 = len > 0 ? utf8[0] : 0
-            let last: UInt8 = len > 0 ? utf8[len &- 1] : 0
+            let utf8Base = utf8.baseAddress
+            let meta = TapeReader.keyMeta(utf8Base: utf8Base, length: len)
             // 16-bit per-object bloom filter rejects missing optional keys in O(1).
-            if (bloom & keyBloomBit(length: len, first: first, last: last)) == 0 {
+            if (bloom & keyBloomBit(length: len, first: meta.first, last: meta.last)) == 0 {
                 return nil
             }
             let len32 = Int32(len)
-            let aux = len > 0 ? (UInt16(first) | (UInt16(last) &<< 8)) : 0
-            let utf8Base = utf8.baseAddress
+            let aux = meta.aux
 
             if let slot = lookupSlot {
                 return findValueIndexWide(slot: slot, utf8Base: utf8Base, length: len, length32: len32, aux: aux)
