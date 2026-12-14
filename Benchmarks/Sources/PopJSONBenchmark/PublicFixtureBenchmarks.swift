@@ -513,6 +513,44 @@ func runPublicFixtureBenchmarks() throws {
             rows: encRows,
             baselineName: "Foundation.JSONEncoder -> Data"
         )
+
+        // Parse + Format (Pretty 2-space + Sorted Keys) vs Foundation.JSONSerialization
+        let popFormatted = try PopJSONDocument(data: data).formattedJSONData(
+            options: [.indentationTwoSpaces, .sortedKeys]
+        )
+        let foundationFormatted = try JSONSerialization.data(
+            withJSONObject: try JSONSerialization.jsonObject(with: data),
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        )
+        verifyEqual(
+            try JSONValue.decode(from: popFormatted),
+            try JSONValue.decode(from: foundationFormatted),
+            "twitter.json formatted output mismatch"
+        )
+
+        var fmtRows: [BenchStats] = []
+        let (f1, _) = try measure("PopJSONDocument.formattedJSONData (2sp+sorted)", bytes: data.count, warmup: 3, iterations: 15) {
+            try PopJSONDocument(data: data).formattedJSONData(
+                options: [.indentationTwoSpaces, .sortedKeys]
+            ).count
+        }
+        fmtRows.append(f1)
+
+        let (f2, _) = try measure("Foundation.JSONSerialization (pretty+sorted)", bytes: data.count, warmup: 3, iterations: 15) {
+            let obj = try JSONSerialization.jsonObject(with: data)
+            return try JSONSerialization.data(
+                withJSONObject: obj,
+                options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+            ).count
+        }
+        fmtRows.append(f2)
+
+        printTable(
+            title: "Public Fixture: twitter.json — Parse + Format (Pretty + Sorted Keys)",
+            bytes: data.count,
+            rows: fmtRows,
+            baselineName: "Foundation.JSONSerialization (pretty+sorted)"
+        )
     }
 
     // -------------------------------------------------------------------------

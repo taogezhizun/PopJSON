@@ -470,6 +470,185 @@ struct PopJSONDocumentTests {
         #expect(String(decoding: deepDoc.compactJSONData(), as: UTF8.self) == deepJSON)
     }
 
+    @Test func formatsDocumentAndSubtreesLosslesslyAcrossAllOptions() throws {
+        let json = """
+        {
+          "z": "a/b",
+          "big": 170141183460469231731687303715884105727,
+          "huge": 1e400,
+          "negZero": -0.0,
+          "nested": { "b": 2, "a": 1, "emptyObj": {}, "emptyArr": [] },
+          "arr": [3, { "d": true, "c": null }],
+          "\\u0061_escaped": "ok"
+        }
+        """
+        let doc = try PopJSONDocument(utf8: json)
+
+        // Default options match compactJSONData()
+        #expect(doc.formattedJSONData() == doc.compactJSONData())
+
+        // .newlineAtEnd only (no pretty, no sort)
+        let compactWithNL = doc.formattedJSONData(options: [.newlineAtEnd])
+        #expect(compactWithNL == doc.compactJSONData() + Data([0x0A]))
+
+        // .sortedKeys compact: sorts keys by unescaped UTF-8 value and keeps huge numbers lossless
+        let sortedCompact = String(decoding: doc.formattedJSONData(options: [.sortedKeys]), as: UTF8.self)
+        #expect(
+            sortedCompact
+                == #"{"\u0061_escaped":"ok","arr":[3,{"c":null,"d":true}],"big":170141183460469231731687303715884105727,"huge":1e400,"negZero":-0.0,"nested":{"a":1,"b":2,"emptyArr":[],"emptyObj":{}},"z":"a/b"}"#
+        )
+
+        // .indentationTwoSpaces + .sortedKeys + .newlineAtEnd (takes precedence over .prettyPrinted)
+        let twoSpace = String(
+            decoding: doc.formattedJSONData(
+                options: [.prettyPrinted, .indentationTwoSpaces, .sortedKeys, .newlineAtEnd]
+            ),
+            as: UTF8.self
+        )
+        let expectedTwoSpace = """
+        {
+          "\\u0061_escaped": "ok",
+          "arr": [
+            3,
+            {
+              "c": null,
+              "d": true
+            }
+          ],
+          "big": 170141183460469231731687303715884105727,
+          "huge": 1e400,
+          "negZero": -0.0,
+          "nested": {
+            "a": 1,
+            "b": 2,
+            "emptyArr": [],
+            "emptyObj": {}
+          },
+          "z": "a/b"
+        }
+
+        """
+        #expect(twoSpace == expectedTwoSpace)
+
+        // .prettyPrinted (4 spaces) on subtree
+        let nestedPretty = String(
+            decoding: try #require(doc["nested"]).formattedJSONData(options: [.prettyPrinted, .sortedKeys]),
+            as: UTF8.self
+        )
+        let expectedNestedPretty = """
+        {
+            "a": 1,
+            "b": 2,
+            "emptyArr": [],
+            "emptyObj": {}
+        }
+        """
+        #expect(nestedPretty == expectedNestedPretty)
+
+        // .escapeSlashes & .escapeUnicode re-escape strings while keeping numbers lossless
+        let unicodeDoc = try PopJSONDocument(
+            utf8: #"{"url":"https://popagent.ai/a\/b","text":"你好🚀","empty":"","big":170141183460469231731687303715884105727}"#
+        )
+        let escaped = String(
+            decoding: unicodeDoc.formattedJSONData(options: [.sortedKeys, .escapeSlashes, .escapeUnicode]),
+            as: UTF8.self
+        )
+        #expect(
+            escaped
+                == #"{"big":170141183460469231731687303715884105727,"empty":"","text":"\u4f60\u597d\ud83d\ude80","url":"https:\/\/popagent.ai\/a\/b"}"#
+        )
+
+        // Top-level scalar fragments with formatting flags
+        let strFrag = try PopJSONDocument(utf8: #""hello/world""#)
+        #expect(
+            String(decoding: strFrag.formattedJSONData(options: [.indentationTwoSpaces, .sortedKeys]), as: UTF8.self)
+                == #""hello/world""#
+        )
+        #expect(
+            String(decoding: strFrag.formattedJSONData(options: [.escapeSlashes, .newlineAtEnd]), as: UTF8.self)
+                == "\"hello\\/world\"\n"
+        )
+        let numFrag = try PopJSONDocument(utf8: "170141183460469231731687303715884105727")
+        #expect(
+            String(decoding: numFrag.formattedJSONData(options: [.indentationTwoSpaces, .sortedKeys]), as: UTF8.self)
+                == "170141183460469231731687303715884105727"
+        )
+        let nullFrag = try PopJSONDocument(utf8: "null")
+        #expect(
+            String(decoding: nullFrag.formattedJSONData(options: [.prettyPrinted, .sortedKeys]), as: UTF8.self)
+                == "null"
+        )
+
+        // JSON5 input formats cleanly to RFC 8259
+        let json5Doc = try PopJSONDocument(utf8: "{ z: 'a/b', a: 0x10, }", allowsJSON5: true)
+        #expect(
+            String(decoding: json5Doc.formattedJSONData(options: [.sortedKeys]), as: UTF8.self)
+                == #"{"a":16,"z":"a/b"}"#
+        )
+
+        // Duplicate keys preserve relative order under .sortedKeys (stable sort)
+        let dupDoc = try PopJSONDocument(utf8: #"{"b":1,"a":2,"b":3}"#)
+        #expect(
+            String(decoding: dupDoc.formattedJSONData(options: [.sortedKeys]), as: UTF8.self)
+                == #"{"a":2,"b":1,"b":3}"#
+        )
+
+        // Deep nesting iterative formattedJSONData() (500 levels)
+        let depth = 500
+        let deepJSON = String(repeating: "[", count: depth) + "1" + String(repeating: "]", count: depth)
+        let deepDoc = try PopJSONDocument(utf8: deepJSON, maxDepth: 512)
+        #expect(String(decoding: deepDoc.formattedJSONData(options: [.sortedKeys]), as: UTF8.self) == deepJSON)
+    }
+
+    @Test func directJSONWriterWritesRawJSONAndDocumentValues() throws {
+        // Splicing raw JSON Data and UnsafeBufferPointer<UInt8> into a streaming array
+        let writer = DirectJSONWriter()
+        writer.writeByte(0x5B) // '['
+        writer.writeRawJSON(Data()) // empty no-op
+        let emptyBuf = UnsafeBufferPointer<UInt8>(start: nil, count: 0)
+        writer.writeRawJSON(emptyBuf) // empty no-op
+
+        let raw1 = Data(#"{"id":1,"huge":170141183460469231731687303715884105727}"#.utf8)
+        writer.writeRawJSON(raw1)
+        writer.writeByte(0x2C) // ','
+        var raw2Str = #"{"id":2,"note":"raw/slice"}"#
+        raw2Str.withUTF8 { utf8 in
+            writer.writeRawJSON(utf8)
+        }
+        writer.writeByte(0x2C) // ','
+
+        let doc = try PopJSONDocument(
+            utf8: #"{"keep":{"id":3,"big":1e400,"path":"a/b","emoji":"你好"}}"#
+        )
+        writer.writeDocumentValue(try #require(doc["keep"]))
+        writer.writeByte(0x5D) // ']'
+
+        let output = writer.finishData()
+        #expect(
+            String(decoding: output, as: UTF8.self)
+                == #"[{"id":1,"huge":170141183460469231731687303715884105727},{"id":2,"note":"raw/slice"},{"id":3,"big":1e400,"path":"a/b","emoji":"你好"}]"#
+        )
+
+        // writeDocument honors escapeSlashes and escapeUnicode on the writer
+        let escapedWriter = DirectJSONWriter(escapeSlashes: true, escapeUnicode: true)
+        escapedWriter.writeDocument(doc)
+        #expect(
+            String(decoding: escapedWriter.finishData(), as: UTF8.self)
+                == #"{"keep":{"id":3,"big":1e400,"path":"a\/b","emoji":"\u4f60\u597d"}}"#
+        )
+
+        // Safe writer reuse after finishData() for writeRawJSON and writeDocumentValue
+        escapedWriter.writeByte(0x5B)
+        escapedWriter.writeRawJSON(Data("1".utf8))
+        escapedWriter.writeByte(0x2C)
+        escapedWriter.writeDocumentValue(try #require(doc["keep"]))
+        escapedWriter.writeByte(0x5D)
+        #expect(
+            String(decoding: escapedWriter.finishData(), as: UTF8.self)
+                == #"[1,{"id":3,"big":1e400,"path":"a\/b","emoji":"\u4f60\u597d"}]"#
+        )
+    }
+
     // MARK: - Zero-Reparse Subtree Codable Decoding
 
     private struct EnvelopePayload: Codable, Equatable, Sendable {

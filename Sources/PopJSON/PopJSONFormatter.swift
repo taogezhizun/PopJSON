@@ -12,13 +12,60 @@ import Foundation
 #endif
 
 /// Pay-only-if-used raw-byte post-processor for compact RFC 8259 JSON produced by
-/// `PopJSONEncoder`. Handles `.sortedKeys`, `.prettyPrinted`,
+/// `PopJSONEncoder` and `PopJSONDocument`. Handles `.sortedKeys`, `.prettyPrinted`,
 /// `.indentationTwoSpaces`, and `.newlineAtEnd` in pure Swift without building an
 /// intermediate AST or losing precision on `Decimal`, `Int128`, `UInt128`, `-0.0`,
 /// or `\uXXXX`/`\/` escapes.
 internal enum PopJSONFormatter {
+    static let postFormatMask: UInt =
+        PopJSONEncoder.OutputFormatting.prettyPrinted.rawValue
+        | PopJSONEncoder.OutputFormatting.indentationTwoSpaces.rawValue
+        | PopJSONEncoder.OutputFormatting.sortedKeys.rawValue
+        | PopJSONEncoder.OutputFormatting.newlineAtEnd.rawValue
+
     private static let sixtyFourSpaces: StaticString =
         "                                                                "
+
+    /// Finalizes a compact JSON `RawJSONBuffer` into `Data` according to `formatting`,
+    /// taking the zero-copy `finishData()` fast path when no post-processing is needed.
+    static func finalizeCompactBuffer(
+        _ raw: inout RawJSONBuffer,
+        formatting: PopJSONEncoder.OutputFormatting
+    ) -> Data {
+        guard (formatting.rawValue & postFormatMask) != 0 else {
+            return raw.finishData()
+        }
+        let sortedKeys = formatting.contains(.sortedKeys)
+        let prettyIndent: Int
+        if formatting.contains(.indentationTwoSpaces) {
+            prettyIndent = 2
+        } else if formatting.contains(.prettyPrinted) {
+            prettyIndent = 4
+        } else {
+            prettyIndent = 0
+        }
+        let newlineAtEnd = formatting.contains(.newlineAtEnd)
+        if !sortedKeys && prettyIndent == 0 {
+            if newlineAtEnd {
+                raw.writeByte(0x0A)
+            }
+            return raw.finishData()
+        }
+        if sortedKeys {
+            return sortAndFormatCompactJSON(
+                src: raw.buffer,
+                count: raw.count,
+                prettyIndent: prettyIndent,
+                newlineAtEnd: newlineAtEnd
+            )
+        }
+        return prettyPrintCompactJSON(
+            src: raw.buffer,
+            count: raw.count,
+            indentStep: prettyIndent,
+            newlineAtEnd: newlineAtEnd
+        )
+    }
 
     @inline(__always)
     private static func writeIndent(_ spaces: Int, to out: inout RawJSONBuffer) {
@@ -37,30 +84,6 @@ internal enum PopJSONFormatter {
                 out.count &+= remaining
             }
         }
-    }
-
-    /// Formats a valid compact JSON buffer according to the requested formatting flags.
-    static func formatCompactJSON(
-        src: UnsafePointer<UInt8>,
-        count: Int,
-        sortedKeys: Bool,
-        prettyIndent: Int,
-        newlineAtEnd: Bool
-    ) -> Data {
-        if sortedKeys {
-            return sortAndFormatCompactJSON(
-                src: src,
-                count: count,
-                prettyIndent: prettyIndent,
-                newlineAtEnd: newlineAtEnd
-            )
-        }
-        return prettyPrintCompactJSON(
-            src: src,
-            count: count,
-            indentStep: prettyIndent,
-            newlineAtEnd: newlineAtEnd
-        )
     }
 
     // MARK: - Iterative Linear Pretty-Printer (No Sorting)

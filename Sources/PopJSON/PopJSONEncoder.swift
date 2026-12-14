@@ -255,14 +255,8 @@ public struct PopJSONEncoder: Sendable {
 
     public init() {}
 
-    private static let postFormatMask: UInt =
-        OutputFormatting.prettyPrinted.rawValue
-        | OutputFormatting.indentationTwoSpaces.rawValue
-        | OutputFormatting.sortedKeys.rawValue
-        | OutputFormatting.newlineAtEnd.rawValue
-
     public func encode<T: Encodable>(_ value: T) throws -> Data {
-        if rareOptions == nil && (outputFormatting.rawValue & Self.postFormatMask) == 0 {
+        if rareOptions == nil && (outputFormatting.rawValue & PopJSONFormatter.postFormatMask) == 0 {
             return try Self.encodeCore(
                 value,
                 escapeSlashes: outputFormatting.contains(.escapeSlashes),
@@ -332,7 +326,7 @@ public struct PopJSONEncoder: Sendable {
                 defer { state.deallocate() }
                 return try withUnsafeMutablePointer(to: &state) { statePtr in
                     try PopJSONEncodingState.encodeRoot(value, state: statePtr)
-                    if (formatting.rawValue & Self.postFormatMask) == 0 {
+                    if (formatting.rawValue & PopJSONFormatter.postFormatMask) == 0 {
                         return statePtr.pointee.raw.finishData()
                     }
                     return Self.finalizeFormatted(statePtr: statePtr, formatting: formatting)
@@ -346,27 +340,7 @@ public struct PopJSONEncoder: Sendable {
         statePtr: UnsafeMutablePointer<PopJSONEncodingState>,
         formatting: OutputFormatting
     ) -> Data {
-        let sortedKeys = formatting.contains(.sortedKeys)
-        let prettyIndent: Int
-        if formatting.contains(.indentationTwoSpaces) {
-            prettyIndent = 2
-        } else if formatting.contains(.prettyPrinted) {
-            prettyIndent = 4
-        } else {
-            prettyIndent = 0
-        }
-        let newlineAtEnd = formatting.contains(.newlineAtEnd)
-        if !sortedKeys && prettyIndent == 0 {
-            statePtr.pointee.raw.writeByte(0x0A)
-            return statePtr.pointee.raw.finishData()
-        }
-        return PopJSONFormatter.formatCompactJSON(
-            src: statePtr.pointee.raw.buffer,
-            count: statePtr.pointee.raw.count,
-            sortedKeys: sortedKeys,
-            prettyIndent: prettyIndent,
-            newlineAtEnd: newlineAtEnd
-        )
+        PopJSONFormatter.finalizeCompactBuffer(&statePtr.pointee.raw, formatting: formatting)
     }
 }
 

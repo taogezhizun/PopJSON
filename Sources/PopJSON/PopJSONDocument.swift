@@ -137,6 +137,21 @@ public struct PopJSONDocument: Sendable, CustomDebugStringConvertible {
         root.compactJSONData()
     }
 
+    /// Serializes the document into RFC 8259 UTF-8 JSON bytes formatted according to
+    /// `options`, preserving numeric tokens losslessly (including integers beyond
+    /// 53-bit `Double` precision, `Decimal`, `-0.0`, and arbitrary precision exponents).
+    ///
+    /// String slices are preserved verbatim unless `.escapeSlashes` or `.escapeUnicode`
+    /// is specified, in which case strings are re-encoded with the requested escaping.
+    /// Supports `.prettyPrinted` (4-space indent), `.indentationTwoSpaces` (2-space
+    /// indent, takes precedence over `.prettyPrinted`), `.sortedKeys`,
+    /// `.escapeSlashes`, `.escapeUnicode`, and `.newlineAtEnd`.
+    public func formattedJSONData(
+        options: PopJSONEncoder.OutputFormatting = []
+    ) -> Data {
+        root.formattedJSONData(options: options)
+    }
+
     /// Decodes the document into `type` using `decoder` directly from the pre-built
     /// tape without re-scanning or re-validating JSON bytes.
     public func decode<T: Decodable>(
@@ -335,7 +350,21 @@ extension PopJSONDocument {
         /// Serializes this subtree into compact RFC 8259 UTF-8 JSON bytes, preserving
         /// numeric tokens and validated string slices losslessly.
         public func compactJSONData() -> Data {
-            storage.serializeCompactJSON(at: index)
+            formattedJSONData(options: [])
+        }
+
+        /// Serializes this subtree into RFC 8259 UTF-8 JSON bytes formatted according to
+        /// `options`, preserving numeric tokens losslessly.
+        ///
+        /// String slices are preserved verbatim unless `.escapeSlashes` or `.escapeUnicode`
+        /// is specified, in which case strings are re-encoded with the requested escaping.
+        /// Supports `.prettyPrinted` (4-space indent), `.indentationTwoSpaces` (2-space
+        /// indent, takes precedence over `.prettyPrinted`), `.sortedKeys`,
+        /// `.escapeSlashes`, `.escapeUnicode`, and `.newlineAtEnd`.
+        public func formattedJSONData(
+            options: PopJSONEncoder.OutputFormatting = []
+        ) -> Data {
+            storage.serializeFormattedJSON(at: index, options: options)
         }
 
         /// Decodes this subtree into `type` using `decoder` directly from the pre-built
@@ -817,9 +846,23 @@ internal final class PopJSONDocumentStorage: @unchecked Sendable {
         }
     }
 
-    func serializeCompactJSON(at index: Int) -> Data {
+    func serializeFormattedJSON(
+        at index: Int,
+        options: PopJSONEncoder.OutputFormatting
+    ) -> Data {
         withExtendedLifetime(self) {
-            TapeReader.serializeCompactJSON(base: bytes, entries: entries, at: index)
+            TapeReader.serializeFormattedJSON(
+                base: bytes,
+                entries: entries,
+                at: index,
+                options: options
+            )
+        }
+    }
+
+    func writeCompactJSON(at index: Int, into buf: inout RawJSONBuffer) {
+        withExtendedLifetime(self) {
+            TapeReader.writeCompactJSON(base: bytes, entries: entries, at: index, into: &buf)
         }
     }
 

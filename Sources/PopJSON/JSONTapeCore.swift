@@ -1042,30 +1042,47 @@ internal enum TapeReader {
         buf.count &+= len &+ 2
     }
 
-    /// Iteratively serializes a tape subtree back into compact RFC 8259 UTF-8 JSON bytes,
-    /// preserving original numeric tokens and validated string slices losslessly.
-    static func serializeCompactJSON(
+    @inline(__always)
+    private static func writeQuotedString(
         base: UnsafePointer<UInt8>,
+        entry: TapeEntry,
+        into buf: inout RawJSONBuffer
+    ) {
+        if buf.escapeOptions.isEmpty {
+            writeRawQuotedString(base: base, entry: entry, into: &buf)
+            return
+        }
+        withDecodedStringBytes(base: base, entry: entry) { decoded in
+            buf.writeStringUTF8(decoded)
+        }
+    }
+
+    private static func initialCompactCapacity(
         entries: UnsafePointer<TapeEntry>,
         at rootIndex: Int
-    ) -> Data {
+    ) -> Int {
         let rootEntry = entries[rootIndex]
-        let initialCap: Int
         switch rootEntry.tag {
         case .array, .object:
             let span = Int(rootEntry.b) &- rootIndex
-            initialCap = max(64, min(1_048_576, span &* 8))
+            return max(64, min(1_048_576, span &* 8))
         case .string:
-            initialCap = max(64, Int(rootEntry.b) &+ 2)
+            return max(64, Int(rootEntry.b) &+ 2)
         case .number:
-            initialCap = max(64, Int(rootEntry.b))
+            return max(64, Int(rootEntry.b))
         case .null, .boolTrue, .boolFalse:
-            initialCap = 64
+            return 64
         }
+    }
 
-        var buf = RawJSONBuffer(initialCapacity: initialCap, escapeSlashes: false, escapeUnicode: false)
-        defer { buf.deallocate() }
-
+    /// Iteratively appends a tape subtree as compact RFC 8259 UTF-8 JSON bytes into `buf`,
+    /// preserving numeric tokens losslessly and honoring `buf.escapeOptions`.
+    static func writeCompactJSON(
+        base: UnsafePointer<UInt8>,
+        entries: UnsafePointer<TapeEntry>,
+        at rootIndex: Int,
+        into buf: inout RawJSONBuffer
+    ) {
         var frames: [CompactFrame] = []
         var cur = rootIndex
         while true {
@@ -1081,7 +1098,7 @@ internal enum TapeReader {
                         }
                         frames[top].hasEmitted = true
                         frames[top].expectingValue = true
-                        writeRawQuotedString(base: base, entry: entries[cur], into: &buf)
+                        writeQuotedString(base: base, entry: entries[cur], into: &buf)
                         cur &+= 1
                         continue
                     }
@@ -1108,7 +1125,7 @@ internal enum TapeReader {
                 buf.writeRawBytes(base.advanced(by: Int(entry.a)), count: Int(entry.b))
                 cur &+= 1
             case .string:
-                writeRawQuotedString(base: base, entry: entry, into: &buf)
+                writeQuotedString(base: base, entry: entry, into: &buf)
                 cur &+= 1
             case .array:
                 buf.writeByte(0x5B) // '['
@@ -1140,7 +1157,25 @@ internal enum TapeReader {
                 break
             }
         }
+    }
 
-        return buf.finishData()
+    /// Iteratively serializes a tape subtree into RFC 8259 UTF-8 JSON bytes formatted
+    /// according to `options`, preserving numeric tokens losslessly.
+    static func serializeFormattedJSON(
+        base: UnsafePointer<UInt8>,
+        entries: UnsafePointer<TapeEntry>,
+        at rootIndex: Int,
+        options: PopJSONEncoder.OutputFormatting
+    ) -> Data {
+        let initialCap = initialCompactCapacity(entries: entries, at: rootIndex)
+        var buf = RawJSONBuffer(
+            initialCapacity: initialCap,
+            escapeSlashes: options.contains(.escapeSlashes),
+            escapeUnicode: options.contains(.escapeUnicode)
+        )
+        defer { buf.deallocate() }
+
+        writeCompactJSON(base: base, entries: entries, at: rootIndex, into: &buf)
+        return PopJSONFormatter.finalizeCompactBuffer(&buf, formatting: options)
     }
 }

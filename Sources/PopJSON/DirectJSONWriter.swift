@@ -746,6 +746,46 @@ public final class DirectJSONWriter {
         raw.writeRawASCII(literal)
     }
 
+    /// Appends pre-validated raw UTF-8 JSON bytes verbatim without escaping or re-parsing.
+    ///
+    /// The caller is responsible for ensuring `utf8` contains valid UTF-8 JSON tokens
+    /// appropriate for the current position in the output stream.
+    @inlinable @inline(__always)
+    public func writeRawJSON(_ utf8: UnsafeBufferPointer<UInt8>) {
+        if let base = utf8.baseAddress, utf8.count > 0 {
+            raw.writeRawBytes(base, count: utf8.count)
+        }
+    }
+
+    /// Appends pre-validated raw UTF-8 JSON bytes from `data` verbatim without escaping
+    /// or re-parsing.
+    ///
+    /// The caller is responsible for ensuring `data` contains valid UTF-8 JSON tokens
+    /// appropriate for the current position in the output stream.
+    @inlinable @inline(__always)
+    public func writeRawJSON(_ data: Data) {
+        guard !data.isEmpty else { return }
+        data.withUnsafeBytes { bytes in
+            if let base = bytes.baseAddress?.assumingMemoryBound(to: UInt8.self) {
+                raw.writeRawBytes(base, count: bytes.count)
+            }
+        }
+    }
+
+    /// Writes a pre-validated `PopJSONDocument.Value` subtree directly from its tape
+    /// into this writer without allocating an intermediate `Data`, preserving numeric
+    /// tokens losslessly and honoring `escapeSlashes` and `escapeUnicode`.
+    public func writeDocumentValue(_ value: PopJSONDocument.Value) {
+        value.storage.writeCompactJSON(at: value.index, into: &raw)
+    }
+
+    /// Writes a pre-validated `PopJSONDocument` directly from its tape into this writer
+    /// without allocating an intermediate `Data`, preserving numeric tokens losslessly
+    /// and honoring `escapeSlashes` and `escapeUnicode`.
+    public func writeDocument(_ document: PopJSONDocument) {
+        writeDocumentValue(document.root)
+    }
+
     @inlinable @inline(__always)
     public func writeNull() {
         raw.writeNull()

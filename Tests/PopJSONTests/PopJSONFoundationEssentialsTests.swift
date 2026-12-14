@@ -47,6 +47,9 @@ struct PopJSONFoundationEssentialsTests {
         let compact = doc.compactJSONData()
         #expect(try decoder.decode(Payload.self, from: compact) == expected)
 
+        let formatted = doc.formattedJSONData(options: [.indentationTwoSpaces, .sortedKeys, .newlineAtEnd])
+        #expect(formatted == encoded)
+
         // ISO-8601 fallback path (week-date or pre-1583 date via Date.ISO8601FormatStyle)
         let earlyJSON = Data(#""1500-01-01T00:00:00Z""#.utf8)
         let earlyDate = try decoder.decode(Date.self, from: earlyJSON)
@@ -73,10 +76,16 @@ struct PopJSONFoundationEssentialsTests {
         let writer = DirectJSONWriter()
         writer.writeRawASCII("{\"ok\":")
         writer.writeBool(true)
+        writer.writeRawASCII(",\"raw\":")
+        writer.writeRawJSON(Data("[1,2]".utf8))
+        writer.writeRawASCII(",\"doc\":")
+        writer.writeDocument(doc)
         writer.writeByte(0x7D)
         let directData = writer.finishData()
-        let parsed = try JSONValue.decode(from: directData)
-        #expect(parsed == .object(["ok": .bool(true)]))
+        let directDoc = try PopJSONDocument(data: directData)
+        #expect(directDoc["ok"]?.boolValue == true)
+        #expect(directDoc["raw"]?[1]?.intValue == 2)
+        #expect(directDoc["doc"]?["amount"]?.decimalValue == expected.amount)
 
         let ast = try JSONValueEncoder().encode(expected)
         let roundTripped = try JSONValueDecoder().decode(Payload.self, from: ast)
