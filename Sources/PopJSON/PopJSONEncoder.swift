@@ -9,48 +9,382 @@ import Foundation
 
 /// High-performance, pure-Swift `Codable` JSON encoder that streams UTF-8 bytes
 /// directly into a single contiguous raw buffer with zero intermediate DOM.
+private struct EncoderOptionFlags: OptionSet, Sendable {
+    let rawValue: UInt8
+
+    static let keyStrategy = EncoderOptionFlags(rawValue: 1 << 0)
+    static let nonConformingFloat = EncoderOptionFlags(rawValue: 1 << 1)
+}
+
+/// Immutable cold-path configuration storage allocated lazily only when a
+/// non-default closure, key strategy, non-conforming float strategy, or
+/// non-empty `userInfo` is configured.
+private final class EncoderRareOptions: @unchecked Sendable {
+    let customDate: (@Sendable (Date, any Encoder) throws -> Void)?
+    let customData: (@Sendable (Data, any Encoder) throws -> Void)?
+    let keyStrategy: PopJSONEncoder.KeyEncodingStrategy
+    let nonConformingFloatStrategy: PopJSONEncoder.NonConformingFloatEncodingStrategy
+    let userInfo: [CodingUserInfoKey: any Sendable]
+    let bridgedUserInfo: [CodingUserInfoKey: Any]?
+
+    init(
+        customDate: (@Sendable (Date, any Encoder) throws -> Void)? = nil,
+        customData: (@Sendable (Data, any Encoder) throws -> Void)? = nil,
+        keyStrategy: PopJSONEncoder.KeyEncodingStrategy = .useDefaultKeys,
+        nonConformingFloatStrategy: PopJSONEncoder.NonConformingFloatEncodingStrategy = .throw,
+        userInfo: [CodingUserInfoKey: any Sendable] = [:]
+    ) {
+        self.customDate = customDate
+        self.customData = customData
+        self.keyStrategy = keyStrategy
+        self.nonConformingFloatStrategy = nonConformingFloatStrategy
+        self.userInfo = userInfo
+        self.bridgedUserInfo = userInfo.isEmpty ? nil : userInfo.mapValues { $0 }
+    }
+}
+
 public struct PopJSONEncoder: Sendable {
+    /// The strategy to use for encoding `Date` values.
     public enum DateEncodingStrategy: Sendable {
+        /// Defer to `Date` for encoding (seconds since Apple reference date).
         case deferredToDate
+        /// Encode `Date` as a UNIX timestamp in seconds since 1970.
         case secondsSince1970
+        /// Encode `Date` as a UNIX timestamp in milliseconds since 1970.
         case millisecondsSince1970
+        /// Encode `Date` as an ISO-8601 formatted UTC string (`YYYY-MM-DDTHH:MM:SSZ`).
         case iso8601
+        /// Encode `Date` using a custom closure.
+        case custom(@Sendable (Date, any Encoder) throws -> Void)
     }
 
+    /// The strategy to use for encoding `Data` values.
     public enum DataEncodingStrategy: Sendable {
+        /// Encode `Data` as a standard RFC 4648 Base64 string.
         case base64
+        /// Defer to `Data` for encoding (array of byte integers).
         case deferredToData
+        /// Encode `Data` using a custom closure.
+        case custom(@Sendable (Data, any Encoder) throws -> Void)
+    }
+
+    /// The strategy to use for automatically changing the value of keys before encoding.
+    public enum KeyEncodingStrategy: Sendable {
+        /// Use the keys specified by each type without conversion.
+        case useDefaultKeys
+        /// Convert from `camelCase` Swift keys to `snake_case` JSON keys (matching `Foundation`).
+        case convertToSnakeCase
+        /// Convert each key using a custom closure receiving the full coding path up to and including the key.
+        case custom(@Sendable ([any CodingKey]) -> any CodingKey)
+    }
+
+    /// The strategy to use for encoding non-conforming IEEE-754 floating-point values (`+∞`, `-∞`, `NaN`).
+    public enum NonConformingFloatEncodingStrategy: Sendable, Equatable {
+        /// Throw an `EncodingError.invalidValue` upon encountering non-conforming floating-point values.
+        case `throw`
+        /// Encode non-conforming floating-point values as the specified JSON strings.
+        case convertToString(positiveInfinity: String, negativeInfinity: String, nan: String)
     }
 
     public struct OutputFormatting: OptionSet, Sendable {
         public let rawValue: UInt
         public init(rawValue: UInt) { self.rawValue = rawValue }
+
+        /// Escape forward slashes (`/`) as `\/`.
         public static let escapeSlashes = OutputFormatting(rawValue: 1 << 0)
+        /// Format output with newlines and 4-space indentation (or 2 spaces when `.indentationTwoSpaces` is also set).
+        public static let prettyPrinted = OutputFormatting(rawValue: 1 << 1)
+        /// Format output with newlines and 2-space indentation (implies `.prettyPrinted`).
+        public static let indentationTwoSpaces = OutputFormatting(rawValue: 1 << 2)
+        /// Sort object keys lexicographically by unescaped UTF-8 code units.
+        public static let sortedKeys = OutputFormatting(rawValue: 1 << 3)
+        /// Escape all non-ASCII Unicode scalars as `\uXXXX` (and UTF-16 surrogate pairs for non-BMP scalars).
+        public static let escapeUnicode = OutputFormatting(rawValue: 1 << 4)
+        /// Append a trailing LF (`\n`) byte at the end of the encoded JSON document.
+        public static let newlineAtEnd = OutputFormatting(rawValue: 1 << 5)
     }
 
-    public var dateEncodingStrategy: DateEncodingStrategy = .deferredToDate
-    public var dataEncodingStrategy: DataEncodingStrategy = .base64
+    private var rareOptions: EncoderRareOptions? = nil
+    private var optionFlags: EncoderOptionFlags = []
+    private var fastDateTag: FastDateStrategyTag = .deferredToDate
+    private var fastDataTag: FastDataStrategyTag = .base64
+    /// Formatting options controlling output readability, key order, and string escaping.
     public var outputFormatting: OutputFormatting = []
+
+    /// The strategy to use in encoding dates. Defaults to `.deferredToDate`.
+    public var dateEncodingStrategy: DateEncodingStrategy {
+        get {
+            switch fastDateTag {
+            case .deferredToDate: return .deferredToDate
+            case .secondsSince1970: return .secondsSince1970
+            case .millisecondsSince1970: return .millisecondsSince1970
+            case .iso8601: return .iso8601
+            case .custom:
+                if let fn = rareOptions?.customDate { return .custom(fn) }
+                return .deferredToDate
+            }
+        }
+        set {
+            switch newValue {
+            case .deferredToDate:
+                fastDateTag = .deferredToDate
+                if rareOptions != nil { updateRareOptions(customDate: .set(nil)) }
+            case .secondsSince1970:
+                fastDateTag = .secondsSince1970
+                if rareOptions != nil { updateRareOptions(customDate: .set(nil)) }
+            case .millisecondsSince1970:
+                fastDateTag = .millisecondsSince1970
+                if rareOptions != nil { updateRareOptions(customDate: .set(nil)) }
+            case .iso8601:
+                fastDateTag = .iso8601
+                if rareOptions != nil { updateRareOptions(customDate: .set(nil)) }
+            case .custom(let fn):
+                fastDateTag = .custom
+                updateRareOptions(customDate: .set(fn))
+            }
+        }
+    }
+
+    /// The strategy to use in encoding binary data. Defaults to `.base64`.
+    public var dataEncodingStrategy: DataEncodingStrategy {
+        get {
+            switch fastDataTag {
+            case .base64: return .base64
+            case .deferredToData: return .deferredToData
+            case .custom:
+                if let fn = rareOptions?.customData { return .custom(fn) }
+                return .base64
+            }
+        }
+        set {
+            switch newValue {
+            case .base64:
+                fastDataTag = .base64
+                if rareOptions != nil { updateRareOptions(customData: .set(nil)) }
+            case .deferredToData:
+                fastDataTag = .deferredToData
+                if rareOptions != nil { updateRareOptions(customData: .set(nil)) }
+            case .custom(let fn):
+                fastDataTag = .custom
+                updateRareOptions(customData: .set(fn))
+            }
+        }
+    }
+
+    /// The strategy to use for encoding keys. Defaults to `.useDefaultKeys`.
+    public var keyEncodingStrategy: KeyEncodingStrategy {
+        get { rareOptions?.keyStrategy ?? .useDefaultKeys }
+        set {
+            if case .useDefaultKeys = newValue {
+                optionFlags.remove(.keyStrategy)
+                if rareOptions != nil { updateRareOptions(keyStrategy: .set(newValue)) }
+            } else {
+                optionFlags.insert(.keyStrategy)
+                updateRareOptions(keyStrategy: .set(newValue))
+            }
+        }
+    }
+
+    /// The strategy to use in encoding non-conforming numbers. Defaults to `.throw`.
+    public var nonConformingFloatEncodingStrategy: NonConformingFloatEncodingStrategy {
+        get { rareOptions?.nonConformingFloatStrategy ?? .throw }
+        set {
+            if case .throw = newValue {
+                optionFlags.remove(.nonConformingFloat)
+                if rareOptions != nil { updateRareOptions(nonConformingFloatStrategy: .set(newValue)) }
+            } else {
+                optionFlags.insert(.nonConformingFloat)
+                updateRareOptions(nonConformingFloatStrategy: .set(newValue))
+            }
+        }
+    }
+
+    /// Contextual user-provided information for use during encoding.
+    public var userInfo: [CodingUserInfoKey: any Sendable] {
+        get { rareOptions?.userInfo ?? [:] }
+        set {
+            if newValue.isEmpty && rareOptions == nil { return }
+            updateRareOptions(userInfo: .set(newValue))
+        }
+    }
+
+    private mutating func updateRareOptions(
+        customDate: OptionPatch<(@Sendable (Date, any Encoder) throws -> Void)?> = .keep,
+        customData: OptionPatch<(@Sendable (Data, any Encoder) throws -> Void)?> = .keep,
+        keyStrategy: OptionPatch<KeyEncodingStrategy> = .keep,
+        nonConformingFloatStrategy: OptionPatch<NonConformingFloatEncodingStrategy> = .keep,
+        userInfo: OptionPatch<[CodingUserInfoKey: any Sendable]> = .keep
+    ) {
+        let cur = rareOptions
+        let cd: (@Sendable (Date, any Encoder) throws -> Void)? = switch customDate {
+        case .keep: cur?.customDate
+        case .set(let v): v
+        }
+        let cb: (@Sendable (Data, any Encoder) throws -> Void)? = switch customData {
+        case .keep: cur?.customData
+        case .set(let v): v
+        }
+        let k: KeyEncodingStrategy = switch keyStrategy {
+        case .keep: cur?.keyStrategy ?? .useDefaultKeys
+        case .set(let v): v
+        }
+        let f: NonConformingFloatEncodingStrategy = switch nonConformingFloatStrategy {
+        case .keep: cur?.nonConformingFloatStrategy ?? .throw
+        case .set(let v): v
+        }
+        let u: [CodingUserInfoKey: any Sendable] = switch userInfo {
+        case .keep: cur?.userInfo ?? [:]
+        case .set(let v): v
+        }
+        if optionFlags.isEmpty && cd == nil && cb == nil && u.isEmpty {
+            rareOptions = nil
+        } else {
+            rareOptions = EncoderRareOptions(
+                customDate: cd,
+                customData: cb,
+                keyStrategy: k,
+                nonConformingFloatStrategy: f,
+                userInfo: u
+            )
+        }
+    }
 
     public init() {}
 
+    private static let postFormatMask: UInt =
+        OutputFormatting.prettyPrinted.rawValue
+        | OutputFormatting.indentationTwoSpaces.rawValue
+        | OutputFormatting.sortedKeys.rawValue
+        | OutputFormatting.newlineAtEnd.rawValue
+
     public func encode<T: Encodable>(_ value: T) throws -> Data {
+        if rareOptions == nil && (outputFormatting.rawValue & Self.postFormatMask) == 0 {
+            return try Self.encodeCore(
+                value,
+                escapeSlashes: outputFormatting.contains(.escapeSlashes),
+                escapeUnicode: outputFormatting.contains(.escapeUnicode),
+                rarePtr: nil,
+                originalPathKeys: nil,
+                activeOptionFlags: [],
+                fastDateTag: fastDateTag,
+                fastDataTag: fastDataTag,
+                formatting: []
+            )
+        }
+        return try encodeSlow(value)
+    }
+
+    @inline(never)
+    private func encodeSlow<T: Encodable>(_ value: T) throws -> Data {
+        let rare = rareOptions
+        let flags = optionFlags
+        let fDate = fastDateTag
+        let fData = fastDataTag
+        let fmt = outputFormatting
+        return try withExtendedLifetime(rare) {
+            let rarePtr: UnsafeRawPointer? = rare.map { UnsafeRawPointer(Unmanaged.passUnretained($0).toOpaque()) }
+            var originalPathKeys: [any CodingKey] = []
+            return try withUnsafeMutablePointer(to: &originalPathKeys) { origKeysPtr in
+                try Self.encodeCore(
+                    value,
+                    escapeSlashes: fmt.contains(.escapeSlashes),
+                    escapeUnicode: fmt.contains(.escapeUnicode),
+                    rarePtr: rarePtr,
+                    originalPathKeys: flags.contains(.keyStrategy) ? origKeysPtr : nil,
+                    activeOptionFlags: flags,
+                    fastDateTag: fDate,
+                    fastDataTag: fData,
+                    formatting: fmt
+                )
+            }
+        }
+    }
+
+    @inline(__always)
+    private static func encodeCore<T: Encodable>(
+        _ value: T,
+        escapeSlashes: Bool,
+        escapeUnicode: Bool,
+        rarePtr: UnsafeRawPointer?,
+        originalPathKeys: UnsafeMutablePointer<[any CodingKey]>?,
+        activeOptionFlags: EncoderOptionFlags,
+        fastDateTag: FastDateStrategyTag,
+        fastDataTag: FastDataStrategyTag,
+        formatting: OutputFormatting
+    ) throws -> Data {
         try withUnsafeTemporaryAllocation(of: PopJSONEncodingState.ScopeMeta.self, capacity: 64) { metaBuf in
             try withUnsafeTemporaryAllocation(of: PopJSONEncodingState.EncodePathStep.self, capacity: 64) { pathBuf in
                 var state = PopJSONEncodingState(
-                    escapeSlashes: outputFormatting.contains(.escapeSlashes),
-                    dateStrategy: dateEncodingStrategy,
-                    dataStrategy: dataEncodingStrategy,
+                    escapeSlashes: escapeSlashes,
+                    escapeUnicode: escapeUnicode,
+                    rareOptions: rarePtr,
+                    originalPathKeys: originalPathKeys,
+                    optionFlags: activeOptionFlags,
+                    fastDateTag: fastDateTag,
+                    fastDataTag: fastDataTag,
                     scopeMeta: metaBuf.baseAddress!,
                     inlinePath: pathBuf.baseAddress!
                 )
                 defer { state.deallocate() }
                 return try withUnsafeMutablePointer(to: &state) { statePtr in
                     try PopJSONEncodingState.encodeRoot(value, state: statePtr)
-                    return statePtr.pointee.raw.finishData()
+                    if (formatting.rawValue & Self.postFormatMask) == 0 {
+                        return statePtr.pointee.raw.finishData()
+                    }
+                    return Self.finalizeFormatted(statePtr: statePtr, formatting: formatting)
                 }
             }
         }
+    }
+
+    @inline(never)
+    private static func finalizeFormatted(
+        statePtr: UnsafeMutablePointer<PopJSONEncodingState>,
+        formatting: OutputFormatting
+    ) -> Data {
+        let sortedKeys = formatting.contains(.sortedKeys)
+        let prettyIndent: Int
+        if formatting.contains(.indentationTwoSpaces) {
+            prettyIndent = 2
+        } else if formatting.contains(.prettyPrinted) {
+            prettyIndent = 4
+        } else {
+            prettyIndent = 0
+        }
+        let newlineAtEnd = formatting.contains(.newlineAtEnd)
+        if !sortedKeys && prettyIndent == 0 {
+            statePtr.pointee.raw.writeByte(0x0A)
+            return statePtr.pointee.raw.finishData()
+        }
+        return PopJSONFormatter.formatCompactJSON(
+            src: statePtr.pointee.raw.buffer,
+            count: statePtr.pointee.raw.count,
+            sortedKeys: sortedKeys,
+            prettyIndent: prettyIndent,
+            newlineAtEnd: newlineAtEnd
+        )
+    }
+}
+
+private protocol _PopJSONStringDictionaryEncodableMarker {
+    func _encodePopStringDictionary(state: UnsafeMutablePointer<PopJSONEncodingState>) throws
+}
+
+extension Dictionary: _PopJSONStringDictionaryEncodableMarker where Key == String, Value: Encodable {
+    fileprivate func _encodePopStringDictionary(state: UnsafeMutablePointer<PopJSONEncodingState>) throws {
+        let (depth, _) = state.pointee.openObject()
+        for (k, v) in self {
+            let cp = state.pointee.checkpoint(depth: depth)
+            _ = state.pointee.writeKeyedPrefixUnchecked(depth: depth, key: k)
+            state.pointee.setOriginalKeyPathStep(at: depth, key: PopCodingKey(stringValue: k))
+            do {
+                try PopJSONEncodingState.encodeValue(v, state: state)
+            } catch {
+                state.pointee.rollback(to: cp, depth: depth)
+                throw error
+            }
+        }
+        state.pointee.closeToCount(depth)
     }
 }
 
@@ -84,6 +418,7 @@ private struct PopJSONEncodingState {
     struct EncodePathStep {
         // >= 0: byte offset of encoded `"..."` key in `raw.buffer`
         // -1: array index stored in `intValue`
+        // -2: original CodingKey stored in `originalPathKeys[intValue]`
         var keyByteOffset: Int
         var intValue: Int
         var hasIntValue: Bool
@@ -129,8 +464,11 @@ private struct PopJSONEncodingState {
     }
 
     var raw: RawJSONBuffer
-    let dateStrategy: PopJSONEncoder.DateEncodingStrategy
-    let dataStrategy: PopJSONEncoder.DataEncodingStrategy
+    let rareOptions: UnsafeRawPointer?
+    let originalPathKeys: UnsafeMutablePointer<[any CodingKey]>?
+    let optionFlags: EncoderOptionFlags
+    let fastDateTag: FastDateStrategyTag
+    let fastDataTag: FastDataStrategyTag
 
     // Zero-allocation LIFO scope stack for nesting depth <= 64 (100% trivial, zero ARC).
     var scopeDepth: Int = 0
@@ -152,16 +490,67 @@ private struct PopJSONEncodingState {
 
     init(
         escapeSlashes: Bool,
-        dateStrategy: PopJSONEncoder.DateEncodingStrategy,
-        dataStrategy: PopJSONEncoder.DataEncodingStrategy,
+        escapeUnicode: Bool,
+        rareOptions: UnsafeRawPointer?,
+        originalPathKeys: UnsafeMutablePointer<[any CodingKey]>?,
+        optionFlags: EncoderOptionFlags,
+        fastDateTag: FastDateStrategyTag,
+        fastDataTag: FastDataStrategyTag,
         scopeMeta: UnsafeMutablePointer<ScopeMeta>,
         inlinePath: UnsafeMutablePointer<EncodePathStep>
     ) {
-        self.raw = RawJSONBuffer(initialCapacity: 512, escapeSlashes: escapeSlashes)
-        self.dateStrategy = dateStrategy
-        self.dataStrategy = dataStrategy
+        self.raw = RawJSONBuffer(initialCapacity: 512, escapeSlashes: escapeSlashes, escapeUnicode: escapeUnicode)
+        self.rareOptions = rareOptions
+        self.originalPathKeys = originalPathKeys
+        self.optionFlags = optionFlags
+        self.fastDateTag = fastDateTag
+        self.fastDataTag = fastDataTag
         self.scopeMeta = scopeMeta
         self.inlinePath = inlinePath
+    }
+
+    @inline(__always)
+    var hasKeyStrategy: Bool { optionFlags.contains(.keyStrategy) }
+
+    @inline(__always)
+    var hasNonConformingFloat: Bool { optionFlags.contains(.nonConformingFloat) }
+
+    @inline(__always)
+    var rare: EncoderRareOptions? {
+        rareOptions.map { Unmanaged<EncoderRareOptions>.fromOpaque($0).takeUnretainedValue() }
+    }
+
+    @inline(__always)
+    var currentUserInfo: [CodingUserInfoKey: Any] {
+        rare?.bridgedUserInfo ?? [:]
+    }
+
+    @inline(never)
+    func transformKey<Key: CodingKey>(_ key: Key, depth: Int) -> String {
+        switch rare?.keyStrategy ?? .useDefaultKeys {
+        case .useDefaultKeys:
+            return key.stringValue
+        case .convertToSnakeCase:
+            return PopJSONKeyTransform.convertToSnakeCase(key.stringValue)
+        case .custom(let fn):
+            var path = materializeCodingPath(depth: depth)
+            path.append(key)
+            return fn(path).stringValue
+        }
+    }
+
+    @inline(never)
+    mutating func setOriginalKeyPathStep(at depth: Int, key: any CodingKey) {
+        guard let keys = originalPathKeys else { return }
+        if depth < keys.pointee.count {
+            keys.pointee[depth] = key
+        } else {
+            while keys.pointee.count < depth {
+                keys.pointee.append(PopCodingKey(intValue: 0))
+            }
+            keys.pointee.append(key)
+        }
+        setPathStep(at: depth, keyByteOffset: -2, intValue: depth, hasIntValue: false)
     }
 
     mutating func deallocate() {
@@ -256,61 +645,18 @@ private struct PopJSONEncodingState {
     @inline(never)
     private static func decodeEncodedJSONKey(in buf: UnsafePointer<UInt8>, at keyStart: Int, limit: Int) -> String {
         guard keyStart >= 0 && keyStart < limit && buf[keyStart] == 0x22 else { return "" }
-        let keyEnd = skipEncodedJSONString(in: buf, from: keyStart, limit: limit)
+        let scanned = JSONByteScanner.skipCompactJSONString(in: buf, from: keyStart, limit: limit)
         let contentStart = keyStart &+ 1
-        let contentLen = max(0, (keyEnd &- 1) &- contentStart)
+        let contentLen = max(0, (scanned.end &- 1) &- contentStart)
         if contentLen == 0 { return "" }
-        if memchr(UnsafeRawPointer(buf.advanced(by: contentStart)), 0x5C, contentLen) == nil {
-            return String(decoding: UnsafeBufferPointer(start: buf.advanced(by: contentStart), count: contentLen), as: UTF8.self)
+        let src = buf.advanced(by: contentStart)
+        if !scanned.hasEscapes {
+            return String(decoding: UnsafeBufferPointer(start: src, count: contentLen), as: UTF8.self)
         }
-        var out: [UInt8] = []
-        out.reserveCapacity(contentLen)
-        var i = contentStart
-        let end = contentStart &+ contentLen
-        while i < end {
-            let b = buf[i]
-            if b != 0x5C {
-                out.append(b)
-                i &+= 1
-                continue
-            }
-            i &+= 1
-            guard i < end else { break }
-            let esc = buf[i]
-            i &+= 1
-            switch esc {
-            case 0x22: out.append(0x22)
-            case 0x5C: out.append(0x5C)
-            case 0x2F: out.append(0x2F)
-            case 0x62: out.append(0x08)
-            case 0x66: out.append(0x0C)
-            case 0x6E: out.append(0x0A)
-            case 0x72: out.append(0x0D)
-            case 0x74: out.append(0x09)
-            case 0x75:
-                guard i &+ 4 <= end else { break }
-                let unit = JSONByteScanner.parseHex4Unchecked(bytes: buf, at: i)
-                i &+= 4
-                let scalarValue: UInt32
-                if unit >= 0xD800 && unit <= 0xDBFF, i &+ 6 <= end, buf[i] == 0x5C, buf[i &+ 1] == 0x75 {
-                    i &+= 2
-                    let low = JSONByteScanner.parseHex4Unchecked(bytes: buf, at: i)
-                    i &+= 4
-                    scalarValue = 0x10000 &+ ((UInt32(unit &- 0xD800) &<< 10) | UInt32(low &- 0xDC00))
-                } else {
-                    scalarValue = UInt32(unit)
-                }
-                var tmp: (UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0)
-                withUnsafeMutableBytes(of: &tmp) { rawTmp in
-                    let p = rawTmp.baseAddress!.assumingMemoryBound(to: UInt8.self)
-                    let n = JSONByteScanner.writeUTF8Scalar(scalarValue, to: p, at: 0)
-                    for j in 0..<n { out.append(p[j]) }
-                }
-            default:
-                out.append(esc)
-            }
+        return withUnsafeTemporaryAllocation(of: UInt8.self, capacity: contentLen) { out in
+            let outLen = JSONByteScanner.unescapeValidatedJSONString(src: src, length: contentLen, into: out.baseAddress!)
+            return String(decoding: UnsafeBufferPointer(start: out.baseAddress!, count: outLen), as: UTF8.self)
         }
-        return String(decoding: out, as: UTF8.self)
     }
 
     @inline(never)
@@ -331,6 +677,8 @@ private struct PopJSONEncodingState {
             if step.keyByteOffset >= 0 {
                 let key = Self.decodeEncodedJSONKey(in: raw.buffer, at: step.keyByteOffset, limit: raw.count)
                 path.append(PopCodingKey(stringValue: key, intValue: step.hasIntValue ? step.intValue : nil))
+            } else if step.keyByteOffset == -2, let orig = originalPathKeys {
+                path.append(orig.pointee[step.intValue])
             } else {
                 path.append(PopCodingKey(intValue: step.intValue))
             }
@@ -784,46 +1132,14 @@ private struct PopJSONEncodingState {
         return finishKeyedMemberSlow(depth: depth, prefix: prefix)
     }
 
+    @inline(__always)
     private static func skipEncodedJSONString(in buf: UnsafePointer<UInt8>, from start: Int, limit: Int) -> Int {
-        var i = start &+ 1
-        while i < limit {
-            let b = buf[i]
-            if b == 0x22 { return i &+ 1 }
-            if b == 0x5C { i &+= 2; continue }
-            i &+= 1
-        }
-        return i
+        JSONByteScanner.skipCompactJSONString(in: buf, from: start, limit: limit).end
     }
 
+    @inline(__always)
     private static func skipEncodedJSONValue(in buf: UnsafePointer<UInt8>, from start: Int, limit: Int) -> Int {
-        guard start < limit else { return start }
-        let first = buf[start]
-        if first == 0x22 {
-            return skipEncodedJSONString(in: buf, from: start, limit: limit)
-        }
-        if first == 0x7B || first == 0x5B {
-            var depth = 1
-            var i = start &+ 1
-            while i < limit && depth > 0 {
-                let b = buf[i]
-                if b == 0x22 {
-                    i = skipEncodedJSONString(in: buf, from: i, limit: limit)
-                    continue
-                }
-                if b == 0x7B || b == 0x5B {
-                    depth &+= 1
-                } else if b == 0x7D || b == 0x5D {
-                    depth &-= 1
-                }
-                i &+= 1
-            }
-            return i
-        }
-        var i = start
-        while i < limit && buf[i] != 0x2C {
-            i &+= 1
-        }
-        return i
+        JSONByteScanner.skipCompactJSONValue(in: buf, from: start, limit: limit)
     }
 
     @inline(never)
@@ -1175,6 +1491,25 @@ private struct PopJSONEncodingState {
     }
 
     @inline(never)
+    mutating func openOrReopenTransformedNestedContainer<Key: CodingKey>(
+        depth: Int,
+        generation: UInt32,
+        codingKey key: Key,
+        isObject: Bool
+    ) -> (depth: Int, generation: UInt32) {
+        guard (try? prepareActiveScope(depth: depth, generation: generation)) != nil else {
+            return (-1, 0)
+        }
+        let encodedKey = transformKey(key, depth: depth)
+        let prefix = writeKeyedPrefixUnchecked(depth: depth, key: encodedKey)
+        let result = openOrReopenNestedContainerSlow(depth: depth, prefix: prefix, keyInt: key.intValue, isObject: isObject)
+        if result.depth >= 0 {
+            setOriginalKeyPathStep(at: depth, key: key)
+        }
+        return result
+    }
+
+    @inline(never)
     private mutating func openOrReopenNestedContainerSlow(
         depth: Int,
         prefix: KeyPrefix,
@@ -1469,10 +1804,55 @@ private struct PopJSONEncodingState {
         )
     }
 
+    @inline(never)
+    mutating func writeNonFiniteDouble(
+        _ value: Double,
+        pathDepth: Int,
+        extraKey: (any CodingKey)? = nil
+    ) throws {
+        if let rare, case .convertToString(let posInf, let negInf, let nan) = rare.nonConformingFloatStrategy {
+            if value.isNaN {
+                raw.writeString(nan)
+            } else if value.sign == .plus {
+                raw.writeString(posInf)
+            } else {
+                raw.writeString(negInf)
+            }
+            return
+        }
+        if let extraKey {
+            try throwNonFiniteDouble(value, pathDepth: pathDepth, extraKey: extraKey)
+        }
+        try throwNonFiniteDouble(value, pathDepth: pathDepth)
+    }
+
+    @inline(never)
+    mutating func writeNonFiniteFloat(
+        _ value: Float,
+        pathDepth: Int,
+        extraKey: (any CodingKey)? = nil
+    ) throws {
+        if let rare, case .convertToString(let posInf, let negInf, let nan) = rare.nonConformingFloatStrategy {
+            if value.isNaN {
+                raw.writeString(nan)
+            } else if value.sign == .plus {
+                raw.writeString(posInf)
+            } else {
+                raw.writeString(negInf)
+            }
+            return
+        }
+        if let extraKey {
+            try throwNonFiniteFloat(value, pathDepth: pathDepth, extraKey: extraKey)
+        }
+        try throwNonFiniteFloat(value, pathDepth: pathDepth)
+    }
+
     @inline(__always)
     mutating func writeDoubleChecked(_ value: Double) throws {
         guard value.isFinite else {
-            try throwNonFiniteDouble(value, pathDepth: scopeDepth)
+            try writeNonFiniteDouble(value, pathDepth: scopeDepth)
+            return
         }
         raw.writeFiniteDouble(value)
     }
@@ -1480,7 +1860,8 @@ private struct PopJSONEncodingState {
     @inline(__always)
     mutating func writeFloatChecked(_ value: Float) throws {
         guard value.isFinite else {
-            try throwNonFiniteFloat(value, pathDepth: scopeDepth)
+            try writeNonFiniteFloat(value, pathDepth: scopeDepth)
+            return
         }
         raw.writeFiniteFloat(value)
     }
@@ -1552,6 +1933,10 @@ private struct PopJSONEncodingState {
             raw.writeBool(b)
         case .number(let n):
             guard n.isFinite else {
+                if hasNonConformingFloat {
+                    try writeNonFiniteDouble(n, pathDepth: scopeDepth)
+                    return
+                }
                 throw NonFiniteJSONValueTrap(value: n, reversedSuffix: [])
             }
             raw.writeFiniteDouble(n)
@@ -1660,6 +2045,11 @@ private struct PopJSONEncodingState {
                 return
             }
         }
+        if state.pointee.hasKeyStrategy,
+           let dictValue = value as? any _PopJSONStringDictionaryEncodableMarker {
+            try dictValue._encodePopStringDictionary(state: state)
+            return
+        }
         try encodeGeneric(value, state: state, isRoot: isRoot)
     }
 
@@ -1673,6 +2063,28 @@ private struct PopJSONEncodingState {
             state.pointee.raw.writeInt128(value as! Int128)
         } else {
             state.pointee.raw.writeUInt128(value as! UInt128)
+        }
+    }
+
+    @inline(never)
+    private static func encodeCustomClosure(
+        state: UnsafeMutablePointer<PopJSONEncodingState>,
+        _ body: (any Encoder) throws -> Void
+    ) throws {
+        let startScopeDepth = state.pointee.scopeDepth
+        let startByteCount = state.pointee.raw.count
+        let encoder = PopSinglePassEncoder(
+            state: state,
+            slotDepth: startScopeDepth,
+            slotByteOffset: startByteCount
+        )
+        try body(encoder)
+        if state.pointee.hasStructuralError {
+            throw state.pointee.buildStructuralError()
+        }
+        state.pointee.closeToCount(startScopeDepth)
+        if state.pointee.raw.count == startByteCount {
+            state.pointee.raw.writeRawASCII("{}")
         }
     }
 
@@ -1691,11 +2103,17 @@ private struct PopJSONEncodingState {
         }
         if T.self == Data.self {
             let data = value as! Data
-            switch state.pointee.dataStrategy {
+            switch state.pointee.fastDataTag {
             case .base64:
-                state.pointee.raw.writeString(data.base64EncodedString())
+                PopJSONBase64.writeEncoded(data, to: &state.pointee.raw)
                 return true
             case .deferredToData:
+                return false
+            case .custom:
+                if let fn = state.pointee.rare?.customData {
+                    try encodeCustomClosure(state: state) { try fn(data, $0) }
+                    return true
+                }
                 return false
             }
         }
@@ -1705,7 +2123,7 @@ private struct PopJSONEncodingState {
         }
         if T.self == Date.self {
             let date = value as! Date
-            switch state.pointee.dateStrategy {
+            switch state.pointee.fastDateTag {
             case .deferredToDate:
                 try state.pointee.writeDoubleChecked(date.timeIntervalSinceReferenceDate)
             case .secondsSince1970:
@@ -1713,7 +2131,11 @@ private struct PopJSONEncodingState {
             case .millisecondsSince1970:
                 try state.pointee.writeDoubleChecked(date.timeIntervalSince1970 * 1000.0)
             case .iso8601:
-                state.pointee.raw.writeString(date.ISO8601Format())
+                PopJSONISO8601.writeDate(date, to: &state.pointee.raw)
+            case .custom:
+                if let fn = state.pointee.rare?.customDate {
+                    try encodeCustomClosure(state: state) { try fn(date, $0) }
+                }
             }
             return true
         }
@@ -1753,11 +2175,12 @@ private struct PopJSONEncodingState {
                     if !firstInner { state.pointee.raw.writeByte(0x2C) }
                     firstInner = false
                     guard v.isFinite else {
-                        try state.pointee.throwNonFiniteDouble(
+                        try state.pointee.writeNonFiniteDouble(
                             v,
                             pathDepth: state.pointee.scopeDepth,
                             extraKey: PopCodingKey(intValue: rowIndex)
                         )
+                        continue
                     }
                     state.pointee.raw.writeFiniteDouble(v)
                 }
@@ -1832,11 +2255,23 @@ private struct PopSinglePassEncoder: Encoder {
     var codingPath: [any CodingKey] {
         slotDepth > 0 ? state.pointee.materializeCodingPath(depth: slotDepth) : []
     }
-    var userInfo: [CodingUserInfoKey: Any] { [:] }
+    var userInfo: [CodingUserInfoKey: Any] { state.pointee.currentUserInfo }
 
     func container<Key: CodingKey>(keyedBy type: Key.Type) -> KeyedEncodingContainer<Key> {
         let (depth, gen) = state.pointee.acquireObject(slotDepth: slotDepth, slotByteOffset: slotByteOffset)
+        if state.pointee.hasKeyStrategy {
+            return transformedKeyedContainer(keyedBy: type, depth: depth, generation: gen)
+        }
         return KeyedEncodingContainer(PopKeyedEncodingContainer<Key>(state: state, depth: depth, generation: gen))
+    }
+
+    @inline(never)
+    private func transformedKeyedContainer<Key: CodingKey>(
+        keyedBy type: Key.Type,
+        depth: Int,
+        generation: UInt32
+    ) -> KeyedEncodingContainer<Key> {
+        KeyedEncodingContainer(PopTransformedKeyedEncodingContainer<Key>(state: state, depth: depth, generation: generation))
     }
 
     func unkeyedContainer() -> any UnkeyedEncodingContainer {
@@ -1875,9 +2310,30 @@ private struct PopKeyedEncodingContainer<Key: CodingKey>: KeyedEncodingContainer
         state.pointee.finishKeyedMember(depth: depth, prefix: prefix)
     }
 
+    @inline(never)
+    private mutating func encodeNonFiniteDouble(_ value: Double, forKey key: Key) throws {
+        guard state.pointee.hasNonConformingFloat else {
+            try state.pointee.throwNonFiniteDouble(value, pathDepth: depth, extraKey: key)
+        }
+        let prefix = try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
+        try state.pointee.writeNonFiniteDouble(value, pathDepth: depth, extraKey: key)
+        state.pointee.finishKeyedMember(depth: depth, prefix: prefix)
+    }
+
+    @inline(never)
+    private mutating func encodeNonFiniteFloat(_ value: Float, forKey key: Key) throws {
+        guard state.pointee.hasNonConformingFloat else {
+            try state.pointee.throwNonFiniteFloat(value, pathDepth: depth, extraKey: key)
+        }
+        let prefix = try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
+        try state.pointee.writeNonFiniteFloat(value, pathDepth: depth, extraKey: key)
+        state.pointee.finishKeyedMember(depth: depth, prefix: prefix)
+    }
+
     mutating func encode(_ value: Double, forKey key: Key) throws {
         guard value.isFinite else {
-            try state.pointee.throwNonFiniteDouble(value, pathDepth: depth, extraKey: key)
+            try encodeNonFiniteDouble(value, forKey: key)
+            return
         }
         let prefix = try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
         state.pointee.raw.writeFiniteDouble(value)
@@ -1886,7 +2342,8 @@ private struct PopKeyedEncodingContainer<Key: CodingKey>: KeyedEncodingContainer
 
     mutating func encode(_ value: Float, forKey key: Key) throws {
         guard value.isFinite else {
-            try state.pointee.throwNonFiniteFloat(value, pathDepth: depth, extraKey: key)
+            try encodeNonFiniteFloat(value, forKey: key)
+            return
         }
         let prefix = try state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue)
         state.pointee.raw.writeFiniteFloat(value)
@@ -2028,9 +2485,10 @@ private struct PopKeyedEncodingContainer<Key: CodingKey>: KeyedEncodingContainer
     }
 
     mutating func superEncoder() -> any Encoder {
-        guard let prefix = try? state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: "super") else {
+        guard (try? state.pointee.prepareActiveScope(depth: depth, generation: generation)) != nil else {
             return PopSinglePassEncoder(state: state, slotDepth: -1, slotByteOffset: -1)
         }
+        let prefix = state.pointee.writeKeyedPrefixUnchecked(depth: depth, key: "super")
         let finalKeyStart = state.pointee.finishKeyedMember(depth: depth, prefix: prefix)
         state.pointee.setPathStep(at: depth, keyByteOffset: finalKeyStart, intValue: 0, hasIntValue: false)
         state.pointee.awaitingValue = true
@@ -2038,12 +2496,174 @@ private struct PopKeyedEncodingContainer<Key: CodingKey>: KeyedEncodingContainer
     }
 
     mutating func superEncoder(forKey key: Key) -> any Encoder {
-        guard let prefix = try? state.pointee.prepareKeyedElement(depth: depth, generation: generation, key: key.stringValue) else {
+        guard (try? state.pointee.prepareActiveScope(depth: depth, generation: generation)) != nil else {
             return PopSinglePassEncoder(state: state, slotDepth: -1, slotByteOffset: -1)
         }
+        let prefix = state.pointee.writeKeyedPrefixUnchecked(depth: depth, key: key.stringValue)
         let finalKeyStart = state.pointee.finishKeyedMember(depth: depth, prefix: prefix)
         let keyInt = key.intValue
         state.pointee.setPathStep(at: depth, keyByteOffset: finalKeyStart, intValue: keyInt ?? 0, hasIntValue: keyInt != nil)
+        state.pointee.awaitingValue = true
+        return PopSinglePassEncoder(state: state, slotDepth: state.pointee.scopeDepth, slotByteOffset: state.pointee.raw.count)
+    }
+}
+
+/// Cold-path keyed container used only when `keyEncodingStrategy` is non-default.
+private struct PopTransformedKeyedEncodingContainer<Key: CodingKey>: KeyedEncodingContainerProtocol {
+    let state: UnsafeMutablePointer<PopJSONEncodingState>
+    let depth: Int
+    let generation: UInt32
+    var codingPath: [any CodingKey] {
+        depth > 0 ? state.pointee.materializeCodingPath(depth: depth) : []
+    }
+
+    private func prepareTransformedKey(_ key: Key) throws -> PopJSONEncodingState.KeyPrefix {
+        try state.pointee.prepareActiveScope(depth: depth, generation: generation)
+        let encodedKey = state.pointee.transformKey(key, depth: depth)
+        return state.pointee.writeKeyedPrefixUnchecked(depth: depth, key: encodedKey)
+    }
+
+    mutating func encodeNil(forKey key: Key) throws {
+        let prefix = try prepareTransformedKey(key)
+        state.pointee.raw.writeNull()
+        state.pointee.finishKeyedMember(depth: depth, prefix: prefix)
+    }
+
+    mutating func encode(_ value: Bool, forKey key: Key) throws {
+        let prefix = try prepareTransformedKey(key)
+        state.pointee.raw.writeBool(value)
+        state.pointee.finishKeyedMember(depth: depth, prefix: prefix)
+    }
+
+    mutating func encode(_ value: String, forKey key: Key) throws {
+        let prefix = try prepareTransformedKey(key)
+        state.pointee.raw.writeString(value)
+        state.pointee.finishKeyedMember(depth: depth, prefix: prefix)
+    }
+
+    mutating func encode(_ value: Double, forKey key: Key) throws {
+        if !value.isFinite {
+            guard state.pointee.hasNonConformingFloat else {
+                try state.pointee.throwNonFiniteDouble(value, pathDepth: depth, extraKey: key)
+            }
+            let prefix = try prepareTransformedKey(key)
+            try state.pointee.writeNonFiniteDouble(value, pathDepth: depth, extraKey: key)
+            state.pointee.finishKeyedMember(depth: depth, prefix: prefix)
+            return
+        }
+        let prefix = try prepareTransformedKey(key)
+        state.pointee.raw.writeFiniteDouble(value)
+        state.pointee.finishKeyedMember(depth: depth, prefix: prefix)
+    }
+
+    mutating func encode(_ value: Float, forKey key: Key) throws {
+        if !value.isFinite {
+            guard state.pointee.hasNonConformingFloat else {
+                try state.pointee.throwNonFiniteFloat(value, pathDepth: depth, extraKey: key)
+            }
+            let prefix = try prepareTransformedKey(key)
+            try state.pointee.writeNonFiniteFloat(value, pathDepth: depth, extraKey: key)
+            state.pointee.finishKeyedMember(depth: depth, prefix: prefix)
+            return
+        }
+        let prefix = try prepareTransformedKey(key)
+        state.pointee.raw.writeFiniteFloat(value)
+        state.pointee.finishKeyedMember(depth: depth, prefix: prefix)
+    }
+
+    mutating func encode(_ value: Int, forKey key: Key) throws { let prefix = try prepareTransformedKey(key); state.pointee.raw.writeInt(value); state.pointee.finishKeyedMember(depth: depth, prefix: prefix) }
+    mutating func encode(_ value: Int8, forKey key: Key) throws { let prefix = try prepareTransformedKey(key); state.pointee.raw.writeInt64(Int64(value)); state.pointee.finishKeyedMember(depth: depth, prefix: prefix) }
+    mutating func encode(_ value: Int16, forKey key: Key) throws { let prefix = try prepareTransformedKey(key); state.pointee.raw.writeInt64(Int64(value)); state.pointee.finishKeyedMember(depth: depth, prefix: prefix) }
+    mutating func encode(_ value: Int32, forKey key: Key) throws { let prefix = try prepareTransformedKey(key); state.pointee.raw.writeInt64(Int64(value)); state.pointee.finishKeyedMember(depth: depth, prefix: prefix) }
+    mutating func encode(_ value: Int64, forKey key: Key) throws { let prefix = try prepareTransformedKey(key); state.pointee.raw.writeInt64(value); state.pointee.finishKeyedMember(depth: depth, prefix: prefix) }
+    mutating func encode(_ value: UInt, forKey key: Key) throws { let prefix = try prepareTransformedKey(key); state.pointee.raw.writeUInt64(UInt64(value)); state.pointee.finishKeyedMember(depth: depth, prefix: prefix) }
+    mutating func encode(_ value: UInt8, forKey key: Key) throws { let prefix = try prepareTransformedKey(key); state.pointee.raw.writeUInt64(UInt64(value)); state.pointee.finishKeyedMember(depth: depth, prefix: prefix) }
+    mutating func encode(_ value: UInt16, forKey key: Key) throws { let prefix = try prepareTransformedKey(key); state.pointee.raw.writeUInt64(UInt64(value)); state.pointee.finishKeyedMember(depth: depth, prefix: prefix) }
+    mutating func encode(_ value: UInt32, forKey key: Key) throws { let prefix = try prepareTransformedKey(key); state.pointee.raw.writeUInt64(UInt64(value)); state.pointee.finishKeyedMember(depth: depth, prefix: prefix) }
+    mutating func encode(_ value: UInt64, forKey key: Key) throws { let prefix = try prepareTransformedKey(key); state.pointee.raw.writeUInt64(value); state.pointee.finishKeyedMember(depth: depth, prefix: prefix) }
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
+    mutating func encode(_ value: Int128, forKey key: Key) throws { let prefix = try prepareTransformedKey(key); state.pointee.raw.writeInt128(value); state.pointee.finishKeyedMember(depth: depth, prefix: prefix) }
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
+    mutating func encode(_ value: UInt128, forKey key: Key) throws { let prefix = try prepareTransformedKey(key); state.pointee.raw.writeUInt128(value); state.pointee.finishKeyedMember(depth: depth, prefix: prefix) }
+
+    mutating func encode<T: Encodable>(_ value: T, forKey key: Key) throws {
+        try state.pointee.prepareActiveScope(depth: depth, generation: generation)
+        let cp = state.pointee.checkpoint(depth: depth)
+        let encodedKey = state.pointee.transformKey(key, depth: depth)
+        let prefix = state.pointee.writeKeyedPrefixUnchecked(depth: depth, key: encodedKey)
+        state.pointee.setOriginalKeyPathStep(at: depth, key: key)
+        do {
+            try PopJSONEncodingState.encodeValue(value, state: state)
+        } catch {
+            state.pointee.rollback(to: cp, depth: depth)
+            throw error
+        }
+        state.pointee.finishKeyedMember(depth: depth, prefix: prefix)
+    }
+
+    mutating func encodeIfPresent(_ value: Bool?, forKey key: Key) throws { if let value { try encode(value, forKey: key) } }
+    mutating func encodeIfPresent(_ value: String?, forKey key: Key) throws { if let value { try encode(value, forKey: key) } }
+    mutating func encodeIfPresent(_ value: Double?, forKey key: Key) throws { if let value { try encode(value, forKey: key) } }
+    mutating func encodeIfPresent(_ value: Float?, forKey key: Key) throws { if let value { try encode(value, forKey: key) } }
+    mutating func encodeIfPresent(_ value: Int?, forKey key: Key) throws { if let value { try encode(value, forKey: key) } }
+    mutating func encodeIfPresent(_ value: Int8?, forKey key: Key) throws { if let value { try encode(value, forKey: key) } }
+    mutating func encodeIfPresent(_ value: Int16?, forKey key: Key) throws { if let value { try encode(value, forKey: key) } }
+    mutating func encodeIfPresent(_ value: Int32?, forKey key: Key) throws { if let value { try encode(value, forKey: key) } }
+    mutating func encodeIfPresent(_ value: Int64?, forKey key: Key) throws { if let value { try encode(value, forKey: key) } }
+    mutating func encodeIfPresent(_ value: UInt?, forKey key: Key) throws { if let value { try encode(value, forKey: key) } }
+    mutating func encodeIfPresent(_ value: UInt8?, forKey key: Key) throws { if let value { try encode(value, forKey: key) } }
+    mutating func encodeIfPresent(_ value: UInt16?, forKey key: Key) throws { if let value { try encode(value, forKey: key) } }
+    mutating func encodeIfPresent(_ value: UInt32?, forKey key: Key) throws { if let value { try encode(value, forKey: key) } }
+    mutating func encodeIfPresent(_ value: UInt64?, forKey key: Key) throws { if let value { try encode(value, forKey: key) } }
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
+    mutating func encodeIfPresent(_ value: Int128?, forKey key: Key) throws { if let value { try encode(value, forKey: key) } }
+    @available(macOS 15.0, iOS 18.0, watchOS 11.0, tvOS 18.0, visionOS 2.0, *)
+    mutating func encodeIfPresent(_ value: UInt128?, forKey key: Key) throws { if let value { try encode(value, forKey: key) } }
+    mutating func encodeIfPresent<T: Encodable>(_ value: T?, forKey key: Key) throws { if let value { try encode(value, forKey: key) } }
+
+    mutating func nestedContainer<NestedKey: CodingKey>(
+        keyedBy keyType: NestedKey.Type,
+        forKey key: Key
+    ) -> KeyedEncodingContainer<NestedKey> {
+        let (nestedDepth, nestedGen) = state.pointee.openOrReopenTransformedNestedContainer(
+            depth: depth,
+            generation: generation,
+            codingKey: key,
+            isObject: true
+        )
+        return KeyedEncodingContainer(PopTransformedKeyedEncodingContainer<NestedKey>(state: state, depth: nestedDepth, generation: nestedGen))
+    }
+
+    mutating func nestedUnkeyedContainer(forKey key: Key) -> any UnkeyedEncodingContainer {
+        let (nestedDepth, nestedGen) = state.pointee.openOrReopenTransformedNestedContainer(
+            depth: depth,
+            generation: generation,
+            codingKey: key,
+            isObject: false
+        )
+        return PopUnkeyedEncodingContainer(state: state, depth: nestedDepth, generation: nestedGen)
+    }
+
+    mutating func superEncoder() -> any Encoder {
+        guard (try? state.pointee.prepareActiveScope(depth: depth, generation: generation)) != nil else {
+            return PopSinglePassEncoder(state: state, slotDepth: -1, slotByteOffset: -1)
+        }
+        let encodedKey = state.pointee.transformKey(PopCodingKey.super, depth: depth)
+        let prefix = state.pointee.writeKeyedPrefixUnchecked(depth: depth, key: encodedKey)
+        state.pointee.finishKeyedMember(depth: depth, prefix: prefix)
+        state.pointee.setOriginalKeyPathStep(at: depth, key: PopCodingKey.super)
+        state.pointee.awaitingValue = true
+        return PopSinglePassEncoder(state: state, slotDepth: state.pointee.scopeDepth, slotByteOffset: state.pointee.raw.count)
+    }
+
+    mutating func superEncoder(forKey key: Key) -> any Encoder {
+        guard (try? state.pointee.prepareActiveScope(depth: depth, generation: generation)) != nil else {
+            return PopSinglePassEncoder(state: state, slotDepth: -1, slotByteOffset: -1)
+        }
+        let encodedKey = state.pointee.transformKey(key, depth: depth)
+        let prefix = state.pointee.writeKeyedPrefixUnchecked(depth: depth, key: encodedKey)
+        state.pointee.finishKeyedMember(depth: depth, prefix: prefix)
+        state.pointee.setOriginalKeyPathStep(at: depth, key: key)
         state.pointee.awaitingValue = true
         return PopSinglePassEncoder(state: state, slotDepth: state.pointee.scopeDepth, slotByteOffset: state.pointee.raw.count)
     }
@@ -2058,12 +2678,41 @@ private struct PopUnkeyedEncodingContainer: UnkeyedEncodingContainer {
         depth > 0 ? state.pointee.materializeCodingPath(depth: depth) : []
     }
 
+    @inline(never)
+    private mutating func encodeNonFiniteDouble(_ value: Double, prepareScope: Bool) throws {
+        guard state.pointee.hasNonConformingFloat else {
+            try state.pointee.throwNonFiniteDouble(value, pathDepth: depth)
+        }
+        if prepareScope {
+            try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation)
+        } else {
+            state.pointee.writeUnkeyedPrefixUnchecked(depth: depth)
+        }
+        try state.pointee.writeNonFiniteDouble(value, pathDepth: depth)
+        state.pointee.incrementElementCount(at: depth)
+    }
+
+    @inline(never)
+    private mutating func encodeNonFiniteFloat(_ value: Float, prepareScope: Bool) throws {
+        guard state.pointee.hasNonConformingFloat else {
+            try state.pointee.throwNonFiniteFloat(value, pathDepth: depth)
+        }
+        if prepareScope {
+            try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation)
+        } else {
+            state.pointee.writeUnkeyedPrefixUnchecked(depth: depth)
+        }
+        try state.pointee.writeNonFiniteFloat(value, pathDepth: depth)
+        state.pointee.incrementElementCount(at: depth)
+    }
+
     mutating func encodeNil() throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeNull(); state.pointee.incrementElementCount(at: depth) }
     mutating func encode(_ value: Bool) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeBool(value); state.pointee.incrementElementCount(at: depth) }
     mutating func encode(_ value: String) throws { try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation); state.pointee.raw.writeString(value); state.pointee.incrementElementCount(at: depth) }
     mutating func encode(_ value: Double) throws {
         guard value.isFinite else {
-            try state.pointee.throwNonFiniteDouble(value, pathDepth: depth)
+            try encodeNonFiniteDouble(value, prepareScope: true)
+            return
         }
         try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation)
         state.pointee.raw.writeFiniteDouble(value)
@@ -2071,7 +2720,8 @@ private struct PopUnkeyedEncodingContainer: UnkeyedEncodingContainer {
     }
     mutating func encode(_ value: Float) throws {
         guard value.isFinite else {
-            try state.pointee.throwNonFiniteFloat(value, pathDepth: depth)
+            try encodeNonFiniteFloat(value, prepareScope: true)
+            return
         }
         try state.pointee.prepareUnkeyedElement(depth: depth, generation: generation)
         state.pointee.raw.writeFiniteFloat(value)
@@ -2096,7 +2746,8 @@ private struct PopUnkeyedEncodingContainer: UnkeyedEncodingContainer {
         if T.self == Double.self {
             let v = value as! Double
             guard v.isFinite else {
-                try state.pointee.throwNonFiniteDouble(v, pathDepth: depth)
+                try encodeNonFiniteDouble(v, prepareScope: false)
+                return
             }
             state.pointee.writeUnkeyedPrefixUnchecked(depth: depth)
             state.pointee.raw.writeFiniteDouble(v)
@@ -2105,7 +2756,8 @@ private struct PopUnkeyedEncodingContainer: UnkeyedEncodingContainer {
         }
         let v = value as! Float
         guard v.isFinite else {
-            try state.pointee.throwNonFiniteFloat(v, pathDepth: depth)
+            try encodeNonFiniteFloat(v, prepareScope: false)
+            return
         }
         state.pointee.writeUnkeyedPrefixUnchecked(depth: depth)
         state.pointee.raw.writeFiniteFloat(v)
@@ -2141,7 +2793,19 @@ private struct PopUnkeyedEncodingContainer: UnkeyedEncodingContainer {
         state.pointee.setPathStep(at: depth, keyByteOffset: -1, intValue: elemIndex, hasIntValue: true)
         state.pointee.incrementElementCount(at: depth)
         let (nestedDepth, nestedGen) = state.pointee.openObject()
+        if state.pointee.hasKeyStrategy {
+            return transformedNestedKeyedContainer(keyedBy: keyType, depth: nestedDepth, generation: nestedGen)
+        }
         return KeyedEncodingContainer(PopKeyedEncodingContainer<NestedKey>(state: state, depth: nestedDepth, generation: nestedGen))
+    }
+
+    @inline(never)
+    private func transformedNestedKeyedContainer<NestedKey: CodingKey>(
+        keyedBy keyType: NestedKey.Type,
+        depth nestedDepth: Int,
+        generation nestedGen: UInt32
+    ) -> KeyedEncodingContainer<NestedKey> {
+        KeyedEncodingContainer(PopTransformedKeyedEncodingContainer<NestedKey>(state: state, depth: nestedDepth, generation: nestedGen))
     }
 
     mutating func nestedUnkeyedContainer() -> any UnkeyedEncodingContainer {
@@ -2175,13 +2839,32 @@ private struct PopSingleValueEncodingContainer: SingleValueEncodingContainer {
         slotDepth > 0 ? state.pointee.materializeCodingPath(depth: slotDepth) : []
     }
 
+    @inline(never)
+    private mutating func encodeNonFiniteDouble(_ value: Double) throws {
+        guard state.pointee.hasNonConformingFloat else {
+            try state.pointee.throwNonFiniteDouble(value, pathDepth: slotDepth)
+        }
+        state.pointee.awaitingValue = false
+        try state.pointee.writeNonFiniteDouble(value, pathDepth: slotDepth)
+    }
+
+    @inline(never)
+    private mutating func encodeNonFiniteFloat(_ value: Float) throws {
+        guard state.pointee.hasNonConformingFloat else {
+            try state.pointee.throwNonFiniteFloat(value, pathDepth: slotDepth)
+        }
+        state.pointee.awaitingValue = false
+        try state.pointee.writeNonFiniteFloat(value, pathDepth: slotDepth)
+    }
+
     mutating func encodeNil() throws { try state.pointee.checkSingleValueSlot(slotDepth: slotDepth, slotByteOffset: slotByteOffset); state.pointee.awaitingValue = false; state.pointee.raw.writeNull() }
     mutating func encode(_ value: Bool) throws { try state.pointee.checkSingleValueSlot(slotDepth: slotDepth, slotByteOffset: slotByteOffset); state.pointee.awaitingValue = false; state.pointee.raw.writeBool(value) }
     mutating func encode(_ value: String) throws { try state.pointee.checkSingleValueSlot(slotDepth: slotDepth, slotByteOffset: slotByteOffset); state.pointee.awaitingValue = false; state.pointee.raw.writeString(value) }
     mutating func encode(_ value: Double) throws {
         try state.pointee.checkSingleValueSlot(slotDepth: slotDepth, slotByteOffset: slotByteOffset)
         guard value.isFinite else {
-            try state.pointee.throwNonFiniteDouble(value, pathDepth: slotDepth)
+            try encodeNonFiniteDouble(value)
+            return
         }
         state.pointee.awaitingValue = false
         state.pointee.raw.writeFiniteDouble(value)
@@ -2189,7 +2872,8 @@ private struct PopSingleValueEncodingContainer: SingleValueEncodingContainer {
     mutating func encode(_ value: Float) throws {
         try state.pointee.checkSingleValueSlot(slotDepth: slotDepth, slotByteOffset: slotByteOffset)
         guard value.isFinite else {
-            try state.pointee.throwNonFiniteFloat(value, pathDepth: slotDepth)
+            try encodeNonFiniteFloat(value)
+            return
         }
         state.pointee.awaitingValue = false
         state.pointee.raw.writeFiniteFloat(value)
