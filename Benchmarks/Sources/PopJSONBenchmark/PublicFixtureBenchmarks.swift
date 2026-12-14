@@ -312,11 +312,19 @@ func runPublicFixtureBenchmarks() throws {
         // Strict pre-loop Parse / Materialize equality check
         let refTwitterTree = try foundationDecoder.decode(JSONValue.self, from: data)
         verifyEqual(try JSONValue.decode(from: data), refTwitterTree)
+        let popTwitterDoc = try PopJSONDocument(data: data)
+        verifyEqual(try popTwitterDoc.jsonValue(), refTwitterTree)
         let yyTwitterDoc = try YYJSONDocument(data: data)
         verifyEqual(yyTwitterDoc.root.map(materializeJSONValue(from:)) ?? .null, refTwitterTree)
 
         // 1A: Parse / Materialize
         var parseRows: [BenchStats] = []
+        let (p0, _) = try measure("PopJSONDocument (pure-Swift lazy DOM)", bytes: data.count, warmup: 3, iterations: 15) {
+            let doc = try PopJSONDocument(data: data)
+            return doc.count ?? 0
+        }
+        parseRows.append(p0)
+
         let (p1, _) = try measure("YYJSONDocument (C DOM parse only)", bytes: data.count, warmup: 3, iterations: 15) {
             let doc = try YYJSONDocument(data: data)
             return doc.rootObject != nil ? 1 : 0
@@ -373,6 +381,38 @@ func runPublicFixtureBenchmarks() throws {
             return c
         }
         sparseRows.append(sp1)
+
+        let (sp1a, _) = try measure("PopJSONDocument (parse + zero-copy utf8)", bytes: data.count, warmup: 3, iterations: 15) {
+            let doc = try PopJSONDocument(data: data)
+            var c = 0
+            if let statuses = doc["statuses"]?.array {
+                for s in statuses {
+                    c &+= s["id_str"]?.utf8Count ?? 0
+                    c &+= s["text"]?.utf8Count ?? 0
+                    c &+= s["user"]?["screen_name"]?.utf8Count ?? 0
+                    c &+= s["retweet_count"]?.intValue ?? 0
+                }
+            }
+            precondition(c == refChecksum)
+            return c
+        }
+        sparseRows.append(sp1a)
+
+        let (sp1b, _) = try measure("PopJSONDocument (parse + String access)", bytes: data.count, warmup: 3, iterations: 15) {
+            let doc = try PopJSONDocument(data: data)
+            var c = 0
+            if let statuses = doc["statuses"]?.array {
+                for s in statuses {
+                    c &+= s["id_str"]?.stringValue?.utf8.count ?? 0
+                    c &+= s["text"]?.stringValue?.utf8.count ?? 0
+                    c &+= s["user"]?["screen_name"]?.stringValue?.utf8.count ?? 0
+                    c &+= s["retweet_count"]?.intValue ?? 0
+                }
+            }
+            precondition(c == refChecksum)
+            return c
+        }
+        sparseRows.append(sp1b)
 
         let (sp2, _) = try measure("YYJSONDocument (parse + access)", bytes: data.count, warmup: 3, iterations: 15) {
             let doc = try YYJSONDocument(data: data)
@@ -480,10 +520,18 @@ func runPublicFixtureBenchmarks() throws {
     // -------------------------------------------------------------------------
     if let data = loadFixture("citm_catalog.json") {
         let popCitmTree = try JSONValue.decode(from: data)
+        let popCitmDoc = try PopJSONDocument(data: data)
+        verifyEqual(try popCitmDoc.jsonValue(), popCitmTree)
         let yyCitmDoc = try YYJSONDocument(data: data)
         precondition((yyCitmDoc.root.map(materializeJSONValue(from:)) ?? .null) == popCitmTree)
 
         var parseRows: [BenchStats] = []
+        let (p0, _) = try measure("PopJSONDocument (pure-Swift lazy DOM)", bytes: data.count, warmup: 2, iterations: 11) {
+            let doc = try PopJSONDocument(data: data)
+            return doc.count ?? 0
+        }
+        parseRows.append(p0)
+
         let (p1, _) = try measure("YYJSONDocument (C DOM parse only)", bytes: data.count, warmup: 2, iterations: 11) {
             let doc = try YYJSONDocument(data: data)
             return doc.rootObject != nil ? 1 : 0
@@ -533,6 +581,25 @@ func runPublicFixtureBenchmarks() throws {
             return c
         }
         sparseRows.append(sp1)
+
+        let (sp1b, _) = try measure("PopJSONDocument (parse + access)", bytes: data.count, warmup: 2, iterations: 11) {
+            let doc = try PopJSONDocument(data: data)
+            var c = 0
+            if let perfs = doc["performances"]?.array {
+                for perf in perfs {
+                    c &+= perf["eventId"]?.intValue ?? 0
+                    c &+= perf["start"]?.intValue ?? 0
+                    if let prices = perf["prices"]?.array {
+                        for price in prices {
+                            c &+= price["amount"]?.intValue ?? 0
+                        }
+                    }
+                }
+            }
+            precondition(c == refCitmSum)
+            return c
+        }
+        sparseRows.append(sp1b)
 
         let (sp2, _) = try measure("YYJSONDocument (parse + access)", bytes: data.count, warmup: 2, iterations: 11) {
             let doc = try YYJSONDocument(data: data)
@@ -646,10 +713,18 @@ func runPublicFixtureBenchmarks() throws {
     // -------------------------------------------------------------------------
     if let data = loadFixture("canada.json") {
         let popCanadaTree = try JSONValue.decode(from: data)
+        let popCanadaDoc = try PopJSONDocument(data: data)
+        verifyEqual(try popCanadaDoc.jsonValue(), popCanadaTree)
         let yyCanadaDoc = try YYJSONDocument(data: data)
         precondition((yyCanadaDoc.root.map(materializeJSONValue(from:)) ?? .null) == popCanadaTree)
 
         var parseRows: [BenchStats] = []
+        let (p0, _) = try measure("PopJSONDocument (pure-Swift lazy DOM)", bytes: data.count, warmup: 2, iterations: 11) {
+            let doc = try PopJSONDocument(data: data)
+            return doc.count ?? 0
+        }
+        parseRows.append(p0)
+
         let (p1, _) = try measure("YYJSONDocument (C DOM parse only)", bytes: data.count, warmup: 2, iterations: 11) {
             let doc = try YYJSONDocument(data: data)
             return doc.rootObject != nil ? 1 : 0
@@ -762,10 +837,18 @@ func runPublicFixtureBenchmarks() throws {
     // -------------------------------------------------------------------------
     if let data = loadFixture("tokenizer.json") {
         let popTokTree = try JSONValue.decode(from: data)
+        let popTokDoc = try PopJSONDocument(data: data)
+        verifyEqual(try popTokDoc.jsonValue(), popTokTree)
         let yyTokDoc = try YYJSONDocument(data: data)
         precondition((yyTokDoc.root.map(materializeJSONValue(from:)) ?? .null) == popTokTree)
 
         var parseRows: [BenchStats] = []
+        let (p0, _) = try measure("PopJSONDocument (pure-Swift lazy DOM)", bytes: data.count, warmup: 1, iterations: 5) {
+            let doc = try PopJSONDocument(data: data)
+            return doc.count ?? 0
+        }
+        parseRows.append(p0)
+
         let (p1, _) = try measure("YYJSONDocument (C DOM parse only)", bytes: data.count, warmup: 1, iterations: 5) {
             let doc = try YYJSONDocument(data: data)
             return doc.rootObject != nil ? 1 : 0

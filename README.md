@@ -15,10 +15,11 @@ PopJSON is designed from the ground up for Swift value types and Swift's ABI. **
 
 - **Pure Swift, zero external dependencies**: No C libraries, no unsafe C-interop build/audit surface, zero transitive dependencies in consumers' `Package.resolved`.
 - **Portable**: Supports macOS 15+, iOS 18+, tvOS 18+, watchOS 11+ (including `arm64_32`), visionOS 2+, and Linux (`swift-tools-version: 6.3`).
-- **Three progressive API tiers** — pay only for the abstraction you need:
-  1. **Drop-in Standard `Codable`**: `PopJSONDecoder` & `PopJSONEncoder` work with any existing `Codable` struct, enum, array, or dictionary — zero model changes required (**1.8×–6.8× vs Foundation**, up to **1.15 GB/s** encode / **995 MB/s** decode), with `Sendable` support for `key*Strategy` (`snake_case` / `.custom`), `outputFormatting` (`.prettyPrinted`, `.indentationTwoSpaces`, `.sortedKeys`, `.escapeSlashes`, `.escapeUnicode`, `.newlineAtEnd`), `nonConformingFloat*Strategy`, pure-Swift `.iso8601` / `.base64` / `.custom` Date & Data strategies, and `userInfo`.
-  2. **Schemaless AST & JSONL**: `JSONValue`, `DirectJSONTree`, `DirectJSONLines`, plus in-memory `JSONValueEncoder` / `JSONValueDecoder` (**418–664 MB/s**).
-  3. **Single-Pass Cursor & Streaming Writer**: `DirectJSONParser` & `DirectJSONWriter` for hot paths that bypass `Codable` containers entirely (**up to 1.75 GB/s** sparse / **1.39 GB/s** full decode).
+- **Four progressive API tiers** — pay only for the abstraction you need:
+  1. **Drop-in Standard `Codable`**: `PopJSONDecoder` & `PopJSONEncoder` work with any existing `Codable` struct, enum, array, or dictionary — zero model changes required (**1.8×–6.9× vs Foundation**, up to **1.15 GB/s** encode / **997 MB/s** decode), with `Sendable` support for `key*Strategy` (`snake_case` / `.custom`), `outputFormatting` (`.prettyPrinted`, `.indentationTwoSpaces`, `.sortedKeys`, `.escapeSlashes`, `.escapeUnicode`, `.newlineAtEnd`), `nonConformingFloat*Strategy`, pure-Swift `.iso8601` / `.base64` / `.custom` Date & Data strategies, and `userInfo`.
+  2. **Read-Only Lazy DOM (`PopJSONDocument`)**: Zero-bridging, `Sendable` tape-backed DOM for fast sparse reads, RFC 6901 JSON Pointer (`doc[pointer: "/a~1b/0"]`), zero-copy UTF-8 string/number inspection, lossless `compactJSONData()`, and zero-reparse subtree `Codable` decoding (**up to 2.10 GB/s** parse-only, **2.04 GB/s** sparse access).
+  3. **Schemaless AST & JSONL**: `JSONValue`, `DirectJSONTree`, `DirectJSONLines`, plus in-memory `JSONValueEncoder` / `JSONValueDecoder` (**418–664 MB/s**).
+  4. **Single-Pass Cursor & Streaming Writer**: `DirectJSONParser` & `DirectJSONWriter` for hot paths that bypass `Codable` containers entirely (**up to 1.91 GB/s** sparse / **1.39 GB/s** full decode).
 - **Strict RFC 8259 & UTF-8 compliance**: Full UTF-8 sequence validation, surrogate-pair handling, unescaped control-character rejection, configurable nesting depth limit, and bit-exact IEEE-754 float round-tripping.
 
 ---
@@ -76,65 +77,72 @@ Uses the exact same four public fixtures as [`swift-yyjson-benchmark`](https://g
 
 | Benchmark | Method | Median (ms) | Throughput (MB/s) | vs Foundation |
 |---|---|---:|---:|---:|
-| **Codable Decode** (`CanadaGeoJSON`) | **`PopJSONDecoder`** | **6.72** | **319.5** | **5.38×** |
-| | `Foundation.JSONDecoder` *(baseline)* | 36.16 | 59.4 | 1.00× |
-| | `YYJSONDecoder(.fast)` | 55.02 | 39.0 | 0.66× |
-| | `YYJSONDecoder(.lossless)` | 62.11 | 34.6 | 0.58× |
-| **Codable Encode** (`CanadaGeoJSON`, 1.99 MiB) | **`PopJSONEncoder` (Ryu)** | **2.89** | **689.3** | **5.66×** |
-| | `Foundation.JSONEncoder` *(baseline)* | 16.36 | 121.9 | 1.00× |
-| | `YYJSONEncoder` | 54.20 | 36.8 | 0.30× |
-| **Parse / Materialize** | `YYJSONDocument` *(C DOM parse only)* | 1.28 | 1,672.5 | 11.20× |
-| | **`PopJSON.DirectJSONParser` (coords cursor)** | **2.33** | **923.3** | **6.18×** |
-| | **`PopJSON.JSONValue.decode`** | **5.20** | **412.6** | **2.76×** |
-| | `YYJSONDocument -> JSONValue` *(materialized)* | 6.01 | 357.2 | 2.39× |
-| | `Foundation.JSONSerialization` *(baseline)* | 14.38 | 149.3 | 1.00× |
+| **Codable Decode** (`CanadaGeoJSON`) | **`PopJSONDecoder`** | **6.74** | **318.5** | **5.43×** |
+| | `Foundation.JSONDecoder` *(baseline)* | 36.57 | 58.7 | 1.00× |
+| | `YYJSONDecoder(.fast)` | 56.66 | 37.9 | 0.65× |
+| | `YYJSONDecoder(.lossless)` | 60.93 | 35.2 | 0.60× |
+| **Codable Encode** (`CanadaGeoJSON`, 1.99 MiB) | **`PopJSONEncoder` (Ryu)** | **2.94** | **677.3** | **5.63×** |
+| | `Foundation.JSONEncoder` *(baseline)* | 16.56 | 120.4 | 1.00× |
+| | `YYJSONEncoder` | 54.33 | 36.7 | 0.30× |
+| **Parse / Materialize** | `YYJSONDocument` *(C DOM parse only)* | 1.31 | 1,638.7 | 11.18× |
+| | **`PopJSONDocument` *(pure-Swift lazy DOM)*** | **1.76** | **1,216.5** | **8.30×** |
+| | **`PopJSON.DirectJSONParser` (coords cursor)** | **2.38** | **901.4** | **6.15×** |
+| | **`PopJSON.JSONValue.decode`** | **5.24** | **409.5** | **2.80×** |
+| | `YYJSONDocument -> JSONValue` *(materialized)* | 6.14 | 349.5 | 2.39× |
+| | `Foundation.JSONSerialization` *(baseline)* | 14.65 | 146.5 | 1.00× |
 
 #### `citm_catalog.json` (1.65 MiB — Event Catalog)
 
 | Benchmark | Method | Median (ms) | Throughput (MB/s) | vs Foundation |
 |---|---|---:|---:|---:|
-| **Codable Decode** (`CitmCatalog`) | **`PopJSONDecoder`** | **4.78** | **344.4** | **2.30×** |
-| | `YYJSONDecoder(.fast)` | 8.75 | 188.2 | 1.26× |
+| **Codable Decode** (`CitmCatalog`) | **`PopJSONDecoder`** | **4.47** | **368.3** | **2.46×** |
+| | `YYJSONDecoder(.fast)` | 8.62 | 191.0 | 1.27× |
 | | `Foundation.JSONDecoder` *(baseline)* | 10.99 | 149.9 | 1.00× |
-| **Codable Encode** (`CitmCatalog`, 0.46 MiB) | **`PopJSONEncoder`** | **2.43** | **188.2** | **4.78×** |
-| | `YYJSONEncoder` | 8.42 | 54.4 | 1.38× |
-| | `Foundation.JSONEncoder` *(baseline)* | 11.63 | 39.4 | 1.00× |
-| **Parse / Materialize** | `YYJSONDocument` *(C DOM parse only)* | 0.41 | 4,028.6 | 11.05× |
-| | **`PopJSON.JSONValue.decode`** | **3.53** | **466.9** | **1.28×** |
-| | `YYJSONDocument -> JSONValue` *(materialized)* | 3.84 | 429.4 | 1.18× |
-| | `Foundation.JSONSerialization` *(baseline)* | 4.52 | 364.5 | 1.00× |
-| | `YYJSONSerialization` | 26.32 | 62.6 | 0.17× |
-| **Parse + Sparse Access** *(performances/prices)* | `YYJSONDocument` (parse + access) | 0.44 | 3,719.3 | 13.01× |
-| | **`PopJSON.DirectJSONParser` (cursor)** | **0.94** | **1,746.1** | **6.11×** |
-| | `Foundation.JSONSerialization` *(baseline)* | 5.76 | 286.0 | 1.00× |
+| **Codable Encode** (`CitmCatalog`, 0.46 MiB) | **`PopJSONEncoder`** | **2.44** | **187.6** | **4.80×** |
+| | `YYJSONEncoder` | 8.36 | 54.8 | 1.40× |
+| | `Foundation.JSONEncoder` *(baseline)* | 11.71 | 39.1 | 1.00× |
+| **Parse / Materialize** | `YYJSONDocument` *(C DOM parse only)* | 0.42 | 3,927.3 | 10.82× |
+| | **`PopJSONDocument` *(pure-Swift lazy DOM)*** | **0.78** | **2,100.0** | **5.79×** |
+| | **`PopJSON.JSONValue.decode`** | **3.57** | **461.3** | **1.27×** |
+| | `YYJSONDocument -> JSONValue` *(materialized)* | 3.89 | 423.5 | 1.17× |
+| | `Foundation.JSONSerialization` *(baseline)* | 4.54 | 362.9 | 1.00× |
+| | `YYJSONSerialization` | 26.78 | 61.5 | 0.17× |
+| **Parse + Sparse Access** *(performances/prices)* | `YYJSONDocument` (parse + access) | 0.45 | 3,672.7 | 13.25× |
+| | **`PopJSONDocument` (parse + access)** | **0.81** | **2,037.9** | **7.35×** |
+| | **`PopJSON.DirectJSONParser` (cursor)** | **0.86** | **1,912.1** | **6.90×** |
+| | `Foundation.JSONSerialization` *(baseline)* | 5.94 | 277.2 | 1.00× |
 
 #### `twitter.json` (0.60 MiB — Nested API Response + CJK Text)
 
 | Benchmark | Method | Median (ms) | Throughput (MB/s) | vs Foundation |
 |---|---|---:|---:|---:|
-| **Codable Decode** (`TwitterFeed`) | `YYJSONDecoder(.fast)` | 0.54 | 1,122.1 | 3.49× |
-| | **`PopJSONDecoder`** | **0.61** | **994.6** | **3.09×** |
-| | `Foundation.JSONDecoder` *(baseline)* | 1.87 | 321.6 | 1.00× |
-| **Codable Encode** (`TwitterFeed`, 0.12 MiB) | **`PopJSONEncoder`** | **0.20** | **587.3** | **4.30×** |
-| | `YYJSONEncoder` | 0.31 | 388.4 | 2.84× |
-| | `Foundation.JSONEncoder` *(baseline)* | 0.88 | 136.6 | 1.00× |
-| **Parse / Materialize** | `YYJSONDocument` *(C DOM parse only)* | 0.16 | 3,767.1 | 16.24× |
-| | **`PopJSON.JSONValue.decode`** | **1.92** | **313.9** | **1.35×** |
-| | `YYJSONDocument -> JSONValue` *(materialized)* | 2.01 | 299.6 | 1.29× |
-| | `Foundation.JSONSerialization` *(baseline)* | 2.60 | 232.0 | 1.00× |
-| | `YYJSONSerialization` | 12.61 | 47.8 | 0.21× |
-| **Parse + Sparse Access** *(4 fields/status)* | `YYJSONDocument` (parse + access) | 0.20 | 3,018.2 | 20.44× |
-| | **`PopJSON.DirectJSONParser` (cursor)** | **0.35** | **1,727.9** | **11.70×** |
-| | `Foundation.JSONSerialization` *(baseline)* | 4.08 | 147.6 | 1.00× |
+| **Codable Decode** (`TwitterFeed`) | `YYJSONDecoder(.fast)` | 0.55 | 1,098.9 | 3.54× |
+| | **`PopJSONDecoder`** | **0.60** | **996.9** | **3.21×** |
+| | `Foundation.JSONDecoder` *(baseline)* | 1.94 | 310.3 | 1.00× |
+| **Codable Encode** (`TwitterFeed`, 0.12 MiB) | **`PopJSONEncoder`** | **0.21** | **568.1** | **4.18×** |
+| | `YYJSONEncoder` | 0.32 | 375.2 | 2.76× |
+| | `Foundation.JSONEncoder` *(baseline)* | 0.88 | 135.9 | 1.00× |
+| **Parse / Materialize** | `YYJSONDocument` *(C DOM parse only)* | 0.16 | 3,692.9 | 16.23× |
+| | **`PopJSONDocument` *(pure-Swift lazy DOM)*** | **0.30** | **2,001.7** | **8.80×** |
+| | **`PopJSON.JSONValue.decode`** | **1.96** | **307.4** | **1.35×** |
+| | `YYJSONDocument -> JSONValue` *(materialized)* | 2.03 | 296.0 | 1.30× |
+| | `Foundation.JSONSerialization` *(baseline)* | 2.65 | 227.6 | 1.00× |
+| | `YYJSONSerialization` | 12.98 | 46.4 | 0.20× |
+| **Parse + Sparse Access** *(4 fields/status)* | `YYJSONDocument` (parse + access) | 0.21 | 2,880.5 | 20.24× |
+| | **`PopJSON.DirectJSONParser` (cursor)** | **0.32** | **1,864.6** | **13.10×** |
+| | **`PopJSONDocument` (parse + zero-copy utf8)** | **0.33** | **1,837.3** | **12.91×** |
+| | **`PopJSONDocument` (parse + `String` access)** | **0.36** | **1,686.0** | **11.85×** |
+| | `Foundation.JSONSerialization` *(baseline)* | 4.23 | 142.3 | 1.00× |
 
 #### `tokenizer.json` (10.89 MiB — HuggingFace Qwen3 BPE, 151k Vocab)
 
 | Benchmark | Method | Median (ms) | Throughput (MB/s) | vs Foundation |
 |---|---|---:|---:|---:|
-| **Parse / Materialize** | `YYJSONDocument` *(C DOM parse only)* | 7.42 | 1,468.1 | 9.66× |
-| | **`PopJSON.JSONValue.decode`** | **46.00** | **236.8** | **1.56×** |
-| | `YYJSONDocument -> JSONValue` *(materialized)* | 54.69 | 199.2 | 1.31× |
-| | `Foundation.JSONSerialization` *(baseline)* | 71.68 | 152.0 | 1.00× |
+| **Parse / Materialize** | `YYJSONDocument` *(C DOM parse only)* | 7.51 | 1,449.9 | 9.71× |
+| | **`PopJSONDocument` *(pure-Swift lazy DOM)*** | **11.67** | **933.1** | **6.25×** |
+| | **`PopJSON.JSONValue.decode`** | **46.21** | **235.7** | **1.58×** |
+| | `YYJSONDocument -> JSONValue` *(materialized)* | 55.19 | 197.4 | 1.32× |
+| | `Foundation.JSONSerialization` *(baseline)* | 72.93 | 149.4 | 1.00× |
 
 ---
 
@@ -182,7 +190,7 @@ Uses the exact same four public fixtures as [`swift-yyjson-benchmark`](https://g
 | | `YYJSONEncoder -> Data` | 8.90 | 312.9 | 1.64× |
 | | `Foundation.JSONEncoder -> Data` *(baseline)* | 14.61 | 190.7 | 1.00× |
 
-> **Where `swift-yyjson` wins**: When your workload is *sparse read-only querying* (e.g., parsing `twitter.json` or `citm_catalog.json` to inspect 3–4 fields without converting the rest into Swift objects), C `yyjson`'s arena-allocated DOM (`YYJSONDocument`, 1.47–4.03 GB/s parse-only) has a clear advantage (~1.7–2.1× faster than PopJSON's pure-Swift cursor, which still hits 1.73–1.75 GB/s), and `YYJSONDecoder(.fast)` also edges out `PopJSONDecoder` on `twitter.json` Codable decode (`0.54 ms` vs `0.61 ms`). Once larger Swift `Codable` models, dictionaries, float arrays, or trees are materialized or serialized, PopJSON eliminates the intermediate C DOM and Swift↔C bridging overhead — winning across every other `Codable` decode, `Codable` encode, dictionary, and tree-materialization benchmark above.
+> **Where `swift-yyjson` wins**: When your workload is *sparse read-only querying* (e.g., parsing `twitter.json` or `citm_catalog.json` to inspect 3–4 fields without converting the rest into Swift objects), C `yyjson`'s arena-allocated DOM (`YYJSONDocument`, 1.45–3.93 GB/s parse-only) has a clear advantage (~1.5–1.9× faster than PopJSON's pure-Swift `PopJSONDocument`, which hits **0.93–2.10 GB/s** parse-only and **1.84–2.04 GB/s** sparse access — `5.8×–12.9×` faster than `Foundation.JSONSerialization`), and `YYJSONDecoder(.fast)` also edges out `PopJSONDecoder` on `twitter.json` Codable decode (`0.55 ms` vs `0.60 ms`). Once larger Swift `Codable` models, dictionaries, float arrays, or trees are materialized or serialized, PopJSON eliminates the intermediate C DOM and Swift↔C bridging overhead — winning across every other `Codable` decode, `Codable` encode, dictionary, and tree-materialization benchmark above.
 
 ---
 
@@ -199,7 +207,7 @@ PopJSON's performance comes from combining modern byte-level and numerical algor
 - **SWAR 8-byte scanning + tight multibyte UTF-8 runs**: Both parser and writer inspect 8 bytes at a time via `UInt64` bitmasks with `trailingZeroBitCount` jumps to detect `< 0x20`, `"`, `\`, or non-ASCII bytes, and stay in a single tight validation loop across consecutive CJK/multibyte UTF-8 characters.
 - **Zero-heap small-object decoding**: `JSONTape` is a stack-hosted struct with stack-allocated `TapeEntry` buffers (for inputs `≤ 256` bytes), a 32-slot inline lookup ring (with persistent overflow hash table for `> 32` simultaneously open wide containers), a zero-ARC parent-linked `PathNode` arena for exact `codingPath` reconstruction on error, and stack scratch buffers for escaped strings `≤ 256` bytes — performing zero heap allocations inside the decoder for small JSON payloads.
 - **Zero-copy JSONL slicing (`DirectJSONLines`)**: Uses `memchr('\n')` over contiguous input bytes to yield non-owning `UnsafeRawBufferPointer` line slices while reusing a single scratch buffer across all lines.
-- **Compact 12-byte Flat Tape (`PopJSONDecoder`)**: Scans the document once into a contiguous raw `TapeEntry` buffer (`12` bytes/token, zero padding). Every `.array` and `.object` header stores its `endIndex`, making subtree skipping `O(1)`.
+- **Compact 12-byte Flat Tape (`JSONTapeCore` — `PopJSONDecoder` & `PopJSONDocument`)**: Scans the document once into a contiguous raw `TapeEntry` buffer (`12` bytes/token, zero padding). Every `.array` and `.object` header stores its `endIndex`, making subtree skipping `O(1)`. `PopJSONDocument` retains its own immutable UTF-8 + tape buffers behind a `Sendable` storage class (with `withExtendedLifetime` pointer guards), builds per-object open-addressed hash tables lazily for wide objects (`> 48` keys) via `Synchronization.Mutex` without thundering-herd allocation, evaluates RFC 6901 JSON Pointers with zero allocations, and feeds any subtree directly into `PopJSONDecoder` without re-scanning JSON bytes.
 
 ### 3. Swift `Codable` & ABI-Aware Optimizations
 - **Per-object 16-bit Key Bloom Filter**: Uses the 2 auxiliary bytes of `.object` tape headers to store a 16-bit bloom mask of all keys present in that object (`0xFFFF` fallback whenever any key contains escapes, guaranteeing zero false negatives). Missing optional fields queried via `decodeIfPresent` return `nil` in two instructions without scanning the object.
@@ -282,7 +290,34 @@ let data = try encoder.encode(
 let decoded = try decoder.decode(Event.self, from: data)
 ```
 
-### 2. Schemaless `JSONValue` & JSONL
+### 2. Read-Only Lazy DOM (`PopJSONDocument`)
+
+```swift
+import PopJSON
+
+let doc = try PopJSONDocument(data: jsonData) // or PopJSONDocument(utf8: jsonString)
+
+// Fast sparse reads without decoding the rest of the document
+if doc["status"]?.utf8Equals("ok") == true,
+   let screenName = doc[pointer: "/statuses/0/user/screen_name"]?.stringValue,
+   let retweets = doc["statuses"]?[0]?["retweet_count"]?.intValue {
+    print(screenName, retweets)
+}
+
+// Zero-copy UTF-8 inspection (no String allocation for unescaped strings)
+let byteCount = doc["statuses"]?[0]?["text"]?.withUTF8Bytes { $0.count }
+
+// Zero-reparse Codable decoding on any subtree with full PopJSONDecoder strategies
+var decoder = PopJSONDecoder()
+decoder.keyDecodingStrategy = .convertFromSnakeCase
+decoder.dateDecodingStrategy = .iso8601
+let payload = try doc["data"]?.decode(MyPayload.self, using: decoder)
+
+// Lossless compact JSON serialization (preserves Decimal, Int128, -0.0, escapes)
+let compactSubtree: Data? = doc["data"]?.compactJSONData()
+```
+
+### 3. Schemaless `JSONValue` & JSONL
 
 ```swift
 import PopJSON
@@ -301,7 +336,7 @@ let bytes = try value.encodeDirect(sortedKeys: true)
 // Conform any enum to `DirectJSONTree` to get `decodeDirect(from:)` and `decodeDirectLines(from:)`.
 ```
 
-### 3. Single-Pass Cursor API (Maximum Throughput)
+### 4. Single-Pass Cursor API (Maximum Throughput)
 
 ```swift
 import PopJSON
@@ -324,7 +359,7 @@ let coords: [(Double, Double)] = try data.withUnsafeBytes { raw in
 }
 ```
 
-### 4. In-Memory `Codable` ↔ `JSONValue`
+### 5. In-Memory `Codable` ↔ `JSONValue`
 
 ```swift
 import PopJSON
@@ -351,8 +386,8 @@ Intentional differences and out-of-scope features compared to `Foundation.JSONDe
 - JSON5 extensions (comments, trailing commas, unquoted keys)
 - Non-LIFO interleaved multi-container writes in custom `Encodable.encode(to:)` implementations (throws `EncodingError` rather than emitting invalid JSON; sequential same-type containers on the same `Encoder`, duplicate keyed writes via last-write-wins, and reopening an existing nested container for the same key merge like `Foundation.JSONEncoder` — for tight loops, hold the nested container once rather than reopening it on every iteration; top-level `Encodable`s that encode nothing throw `EncodingError.invalidValue`, while nested and synthesized empty structs emit `{}`)
 - `JSONSerialization`-style Objective-C `Any`/`NSNumber` bridging
-- **128-bit integers (`Int128` / `UInt128`)**: Full exact round-trip support on `PopJSONEncoder` / `PopJSONDecoder` (macOS 15+ / iOS 18+); the `Double`-backed `JSONValue` AST retains IEEE-754 53-bit integer precision.
-- **Duplicate object keys**: Per RFC 8259 §4, object member names should be unique; on duplicate keys (`{"a":1,"a":2}`), `PopJSONDecoder` deterministically resolves the first occurrence across structs, `Dictionary`, `JSONValue`, and repeated keyed reads (matching `Foundation.JSONDecoder`), while `JSONValue.decode` retains the last occurrence (matching `Foundation.JSONSerialization`).
+- **128-bit integers (`Int128` / `UInt128`)**: Full exact round-trip support on `PopJSONEncoder`, `PopJSONDecoder`, and `PopJSONDocument` (`int128Value` / `uint128Value`, macOS 15+ / iOS 18+); the `Double`-backed `JSONValue` AST retains IEEE-754 53-bit integer precision.
+- **Duplicate object keys**: Per RFC 8259 §4, object member names should be unique; on duplicate keys (`{"a":1,"a":2}`), `PopJSONDecoder` and `PopJSONDocument` keyed lookups / `jsonValue()` deterministically resolve the first occurrence (matching `Foundation.JSONDecoder`), `PopJSONDocument.ObjectView` iteration preserves all raw members in document order, and `JSONValue.decode` retains the last occurrence (matching `Foundation.JSONSerialization`).
 - **Object key matching**: Keys are matched by exact UTF-8 bytes (matching RFC 8259 §8.3, `swift-yyjson`, and `serde_json`), rather than Swift `String` Unicode canonical equivalence (NFC vs NFD).
 
 ---
