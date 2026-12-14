@@ -16,7 +16,7 @@ PopJSON is designed from the ground up for Swift value types and Swift's ABI. **
 - **Pure Swift, zero external dependencies**: No C libraries, no unsafe C-interop build/audit surface, zero transitive dependencies in consumers' `Package.resolved`.
 - **Portable**: Supports macOS 15+, iOS 18+, tvOS 18+, watchOS 11+ (including `arm64_32`), visionOS 2+, and Linux (`swift-tools-version: 6.3`).
 - **Three progressive API tiers** — pay only for the abstraction you need:
-  1. **Drop-in Standard `Codable`**: `PopJSONDecoder` & `PopJSONEncoder` work with any existing `Codable` struct, enum, array, or dictionary — zero model changes required (**1.8×–6.8× vs Foundation**, up to **1.15 GB/s** encode / **995 MB/s** decode).
+  1. **Drop-in Standard `Codable`**: `PopJSONDecoder` & `PopJSONEncoder` work with any existing `Codable` struct, enum, array, or dictionary — zero model changes required (**1.8×–6.8× vs Foundation**, up to **1.15 GB/s** encode / **995 MB/s** decode), with `Sendable` support for `key*Strategy` (`snake_case` / `.custom`), `outputFormatting` (`.prettyPrinted`, `.indentationTwoSpaces`, `.sortedKeys`, `.escapeSlashes`, `.escapeUnicode`, `.newlineAtEnd`), `nonConformingFloat*Strategy`, pure-Swift `.iso8601` / `.base64` / `.custom` Date & Data strategies, and `userInfo`.
   2. **Schemaless AST & JSONL**: `JSONValue`, `DirectJSONTree`, `DirectJSONLines`, plus in-memory `JSONValueEncoder` / `JSONValueDecoder` (**418–664 MB/s**).
   3. **Single-Pass Cursor & Streaming Writer**: `DirectJSONParser` & `DirectJSONWriter` for hot paths that bypass `Codable` containers entirely (**up to 1.75 GB/s** sparse / **1.39 GB/s** full decode).
 - **Strict RFC 8259 & UTF-8 compliance**: Full UTF-8 sequence validation, surrogate-pair handling, unescaped control-character rejection, configurable nesting depth limit, and bit-exact IEEE-754 float round-tripping.
@@ -207,6 +207,10 @@ PopJSON's performance comes from combining modern byte-level and numerical algor
 - **Zero Hot-Path ARC, Exclusivity Checks, or Dynamic Casts**:
   - Both `JSONTape` (decoder) and `PopJSONEncodingState` (encoder) are stack-hosted structs passed via raw `UnsafeMutablePointer` to ephemeral `Codable` containers, eliminating class allocations, atomic retain/release traffic, and `swift_beginAccess`/`swift_endAccess` exclusivity checks.
   - Value unboxing branches on `TapeTag` first and uses exact metatype equality (`T.self == ...`) rather than `as` dynamic casts (`swift_dynamicCast`).
+- **Pay-Only-If-Used Strategies & Zero ObjC Bridging**:
+  - Rarely used options (`key*Strategy`, `nonConformingFloat*Strategy`, `.custom` closures, `userInfo`) live behind an immutable lazy box and dedicated cold keyed containers, leaving default `Codable` hot paths completely branch-free.
+  - `.prettyPrinted`, `.indentationTwoSpaces`, `.sortedKeys`, and `.newlineAtEnd` run as an iterative raw-byte post-pass without building an intermediate AST, preserving `Decimal`, `Int128`/`UInt128`, `-0.0`, and string escapes verbatim.
+  - Snake-case conversion, ISO-8601 calendar arithmetic (Howard Hinnant civil calendar), and strict RFC 4648 Base64 encoding/decoding are implemented in pure Swift with zero Objective-C/`NSString`/`DateFormatter` bridging for identical behavior and performance on Apple platforms and Linux.
 
 ### 4. Modern IEEE-754 Number Algorithms (Pure Swift)
 - **Parsing — Single-Rounding Eisel-Lemire (`EiselLemire.swift`)**: Uses native 64×64→128-bit widening multiplication (`UInt64.multipliedFullWidth(by:)`) with a split 128-bit power-of-5 table covering exponents `-342...308`. The 99.6% fast path touches only the 5.2 KiB `pow5Hi` table (L1-cache resident) and produces bit-exact, single-rounding IEEE-754 `Double` and `Float` values with zero heap allocations, delegating only rare subnormal/overflow/midpoint boundaries to an exact fallback. Fractional and scientific-notation `Int64`/`UInt64` literals (e.g. `9007199254740993.0`, `90071992547409930e-1`) are parsed directly from exact decimal bytes without routing through `Double`.
@@ -257,13 +261,25 @@ Then depend on `"PopJSON"` in your target.
 import PopJSON
 
 struct Event: Codable, Equatable {
-    let id: Int
+    let eventID: Int
     let kind: String
+    let createdAt: Date
     let tags: [String]
 }
 
-let data = try PopJSONEncoder().encode(Event(id: 1, kind: "ok", tags: ["swift", "json"]))
-let decoded = try PopJSONDecoder().decode(Event.self, from: data)
+var encoder = PopJSONEncoder()
+encoder.keyEncodingStrategy = .convertToSnakeCase
+encoder.dateEncodingStrategy = .iso8601
+encoder.outputFormatting = [.indentationTwoSpaces, .sortedKeys]
+
+var decoder = PopJSONDecoder()
+decoder.keyDecodingStrategy = .convertFromSnakeCase
+decoder.dateDecodingStrategy = .iso8601
+
+let data = try encoder.encode(
+    Event(eventID: 1, kind: "ok", createdAt: Date(timeIntervalSince1970: 1_760_000_000), tags: ["swift", "json"])
+)
+let decoded = try decoder.decode(Event.self, from: data)
 ```
 
 ### 2. Schemaless `JSONValue` & JSONL
@@ -321,12 +337,17 @@ let roundTripped = try JSONValueDecoder().decode(MyType.self, from: ast)
 
 ## Current Scope & Foundation Parity Notes
 
-PopJSON currently focuses on strict RFC 8259 JSON and high-throughput default `Codable` paths. Compared to `Foundation.JSONDecoder` / `JSONEncoder`, the following options are not yet implemented:
+`PopJSONDecoder` and `PopJSONEncoder` are `Sendable`, pure-Swift, and follow a pay-only-if-used design (zero overhead on default `Codable` paths). Supported configuration options include:
 
-- `keyDecodingStrategy` / `keyEncodingStrategy` (`.convertFromSnakeCase` / `.convertToSnakeCase` / `.custom`)
-- `outputFormatting` options `.prettyPrinted` and `.sortedKeys` on `PopJSONEncoder` (`.sortedKeys` is available on `JSONValue.encodeDirect(sortedKeys: true)`)
-- `nonConformingFloatDecodingStrategy` / `nonConformingFloatEncodingStrategy`
-- `.formatted(DateFormatter)` and `.custom` strategies for `Date` / `Data`, and `userInfo` propagation
+- **`keyDecodingStrategy` / `keyEncodingStrategy`**: `.useDefaultKeys`, `.convertFromSnakeCase` / `.convertToSnakeCase` (pure-Swift Unicode implementation matching `Foundation`, with `Dictionary<String, Value>` keys exempt), and `.custom(@Sendable ([any CodingKey]) -> any CodingKey)`.
+- **`outputFormatting`**: `.prettyPrinted` (4-space indent), `.indentationTwoSpaces` (2-space indent, implies pretty-printing), `.sortedKeys` (lexicographic by unescaped UTF-8 code units), `.escapeSlashes`, `.escapeUnicode` (`\uXXXX` / UTF-16 surrogate pairs for non-ASCII scalars), and `.newlineAtEnd`.
+- **`nonConformingFloatDecodingStrategy` / `nonConformingFloatEncodingStrategy`**: `.throw` and `.convertFromString` / `.convertToString`.
+- **`dateDecodingStrategy` / `dateEncodingStrategy` & `dataDecodingStrategy` / `dataEncodingStrategy`**: `.deferredToDate`, `.secondsSince1970`, `.millisecondsSince1970`, `.iso8601` (pure-Swift fast path), `.base64` (pure-Swift fast path), `.deferredToData`, and `.custom`.
+- **`userInfo`**: `[CodingUserInfoKey: any Sendable]`, propagated across all containers and `superDecoder` / `superEncoder` boundaries while preserving strict Swift 6 `Sendable` conformance.
+
+Intentional differences and out-of-scope features compared to `Foundation.JSONDecoder` / `JSONEncoder`:
+
+- `.formatted(DateFormatter)` (non-`Sendable` / ICU `NSFormatter` dependency; use `.custom` for custom date formatting)
 - JSON5 extensions (comments, trailing commas, unquoted keys)
 - Non-LIFO interleaved multi-container writes in custom `Encodable.encode(to:)` implementations (throws `EncodingError` rather than emitting invalid JSON; sequential same-type containers on the same `Encoder`, duplicate keyed writes via last-write-wins, and reopening an existing nested container for the same key merge like `Foundation.JSONEncoder` — for tight loops, hold the nested container once rather than reopening it on every iteration; top-level `Encodable`s that encode nothing throw `EncodingError.invalidValue`, while nested and synthesized empty structs emit `{}`)
 - `JSONSerialization`-style Objective-C `Any`/`NSNumber` bridging
