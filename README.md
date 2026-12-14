@@ -249,7 +249,7 @@ Add `PopJSON` to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/tutu-studio/PopJSON.git", from: "1.1.9"),
+    .package(url: "https://github.com/tutu-studio/PopJSON.git", from: "1.2.0"),
 ]
 ```
 
