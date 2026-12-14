@@ -257,7 +257,7 @@ Add `PopJSON` to your `Package.swift`:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/tutu-studio/PopJSON.git", from: "1.3.0"),
+    .package(url: "https://github.com/tutu-studio/PopJSON.git", from: "1.4.0"),
 ]
 ```
 
@@ -366,6 +366,29 @@ import PopJSON
 
 let ast = try JSONValueEncoder().encode(myCodableValue)
 let roundTripped = try JSONValueDecoder().decode(MyType.self, from: ast)
+```
+
+### 6. Opt-In JSON5 (1.0.0)
+
+```swift
+import PopJSON
+
+let json5 = """
+{
+  // Comments, trailing commas, unquoted keys, single quotes, hex & special floats
+  name: 'PopAgent',
+  maxTokens: 0x1000,
+  temperature: .7,
+  timeout: Infinity,
+}
+"""
+
+var decoder = PopJSONDecoder()
+decoder.allowsJSON5 = true
+let config = try decoder.decode(Config.self, from: Data(json5.utf8))
+
+let doc = try PopJSONDocument(utf8: json5, allowsJSON5: true)
+let maxTokens = doc["maxTokens"]?.intValue // 4096
 ```
 
 ---
