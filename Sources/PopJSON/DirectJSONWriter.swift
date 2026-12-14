@@ -9,6 +9,15 @@ import Foundation
 
 // MARK: - Shared Raw UTF-8 JSON Buffer (Zero-Duplication Value Core)
 
+@usableFromInline
+internal struct StringEscapeOptions: OptionSet, Sendable {
+    @usableFromInline let rawValue: UInt8
+    @inlinable init(rawValue: UInt8) { self.rawValue = rawValue }
+
+    @usableFromInline static let escapeSlashes = StringEscapeOptions(rawValue: 1 << 0)
+    @usableFromInline static let escapeUnicode = StringEscapeOptions(rawValue: 1 << 1)
+}
+
 /// Low-level contiguous raw UTF-8 JSON byte buffer shared by `DirectJSONWriter`
 /// and `PopJSONEncoder`. Stored inline inside owning classes so both public
 /// streaming writes and `Codable` encoding share one implementation with zero
@@ -19,7 +28,13 @@ struct RawJSONBuffer {
     @usableFromInline var capacity: Int
     @usableFromInline var count: Int = 0
     @usableFromInline var ownsBuffer: Bool = true
-    @usableFromInline let escapeSlashes: Bool
+    @usableFromInline let escapeOptions: StringEscapeOptions
+
+    @inlinable @inline(__always)
+    var escapeSlashes: Bool { escapeOptions.contains(.escapeSlashes) }
+
+    @inlinable @inline(__always)
+    var escapeUnicode: Bool { escapeOptions.contains(.escapeUnicode) }
 
     @usableFromInline
     static let twoDigitTable: StaticString =
@@ -29,14 +44,17 @@ struct RawJSONBuffer {
     static let hexTable: StaticString = "0123456789abcdef"
 
     @usableFromInline
-    init(initialCapacity: Int, escapeSlashes: Bool) {
+    init(initialCapacity: Int, escapeSlashes: Bool, escapeUnicode: Bool = false) {
         let cap = max(64, initialCapacity)
         guard let raw = malloc(cap) else {
             fatalError("PopJSON failed to allocate \(cap) bytes")
         }
         self.buffer = raw.assumingMemoryBound(to: UInt8.self)
         self.capacity = cap
-        self.escapeSlashes = escapeSlashes
+        var opts: StringEscapeOptions = []
+        if escapeSlashes { opts.insert(.escapeSlashes) }
+        if escapeUnicode { opts.insert(.escapeUnicode) }
+        self.escapeOptions = opts
     }
 
     @usableFromInline
@@ -357,7 +375,7 @@ struct RawJSONBuffer {
                 return
             }
 
-            if len <= 24 && !escapeSlashes {
+            if len <= 24 && escapeOptions.isEmpty {
                 var i = 0
                 while i < len {
                     let b = src[i]
@@ -412,7 +430,7 @@ struct RawJSONBuffer {
         }
 
         // Speculative single-pass copy for short strings (avoids libc memcpy call overhead).
-        if len <= 24 && !escapeSlashes {
+        if len <= 24 && escapeOptions.isEmpty {
             var i = 0
             while i < len {
                 let b = src[i]
@@ -442,12 +460,11 @@ struct RawJSONBuffer {
 
     @inlinable @inline(__always)
     mutating func writeStringBody(src: UnsafePointer<UInt8>, len: Int) {
-        let escapeSlash = escapeSlashes
-        var chunkStart = 0
-        var i = 0
-
-        while i < len {
-            if !escapeSlash {
+        let options = escapeOptions
+        if options.isEmpty {
+            var chunkStart = 0
+            var i = 0
+            while i < len {
                 while i &+ 8 <= len {
                     let word = UnsafeRawPointer(src.advanced(by: i)).loadUnaligned(as: UInt64.self)
                     let lowCtrl = (word &- 0x2020_2020_2020_2020) & ~word
@@ -465,26 +482,66 @@ struct RawJSONBuffer {
                     #endif
                     break
                 }
-            }
-            while i < len {
-                let b = src[i]
-                if b >= 0x20 && b != 0x22 && b != 0x5C && (!escapeSlash || b != 0x2F) {
+                while i < len {
+                    let b = src[i]
+                    if b >= 0x20 && b != 0x22 && b != 0x5C {
+                        i &+= 1
+                        continue
+                    }
+                    let plainLen = i &- chunkStart
+                    if plainLen > 0 {
+                        ensureCapacity(plainLen &+ 6)
+                        memcpy(buffer.advanced(by: count), src.advanced(by: chunkStart), plainLen)
+                        count &+= plainLen
+                    } else {
+                        ensureCapacity(6)
+                    }
+                    writeEscapedByte(b)
                     i &+= 1
-                    continue
+                    chunkStart = i
+                    break
                 }
-                let plainLen = i &- chunkStart
-                if plainLen > 0 {
-                    ensureCapacity(plainLen &+ 6)
-                    memcpy(buffer.advanced(by: count), src.advanced(by: chunkStart), plainLen)
-                    count &+= plainLen
-                } else {
-                    ensureCapacity(6)
-                }
+            }
+            let remLen = len &- chunkStart
+            if remLen > 0 {
+                ensureCapacity(remLen)
+                memcpy(buffer.advanced(by: count), src.advanced(by: chunkStart), remLen)
+                count &+= remLen
+            }
+            return
+        }
+        writeStringBodyWithOptions(src: src, len: len, options: options)
+    }
+
+    @usableFromInline
+    @inline(never)
+    mutating func writeStringBodyWithOptions(src: UnsafePointer<UInt8>, len: Int, options: StringEscapeOptions) {
+        let escapeSlash = options.contains(.escapeSlashes)
+        let escapeUni = options.contains(.escapeUnicode)
+        var chunkStart = 0
+        var i = 0
+
+        while i < len {
+            let b = src[i]
+            if b >= 0x20 && b != 0x22 && b != 0x5C && (!escapeSlash || b != 0x2F) && (!escapeUni || b < 0x80) {
+                i &+= 1
+                continue
+            }
+            let plainLen = i &- chunkStart
+            if plainLen > 0 {
+                ensureCapacity(plainLen &+ 12)
+                memcpy(buffer.advanced(by: count), src.advanced(by: chunkStart), plainLen)
+                count &+= plainLen
+            } else {
+                ensureCapacity(12)
+            }
+            if b < 0x80 {
                 writeEscapedByte(b)
                 i &+= 1
-                chunkStart = i
-                break
+            } else {
+                i = writeEscapedUTF8Scalar(src: src, len: len, at: i)
             }
+            chunkStart = i
         }
         let remLen = len &- chunkStart
         if remLen > 0 {
@@ -492,6 +549,56 @@ struct RawJSONBuffer {
             memcpy(buffer.advanced(by: count), src.advanced(by: chunkStart), remLen)
             count &+= remLen
         }
+    }
+
+    @usableFromInline
+    @inline(__always)
+    mutating func writeUnicodeEscapeUnit(_ unit: UInt16) {
+        Self.hexTable.withUTF8Buffer { hex in
+            buffer[count] = 0x5C
+            buffer[count &+ 1] = 0x75
+            buffer[count &+ 2] = hex[Int((unit >> 12) & 0x0F)]
+            buffer[count &+ 3] = hex[Int((unit >> 8) & 0x0F)]
+            buffer[count &+ 4] = hex[Int((unit >> 4) & 0x0F)]
+            buffer[count &+ 5] = hex[Int(unit & 0x0F)]
+        }
+        count &+= 6
+    }
+
+    @usableFromInline
+    mutating func writeEscapedUTF8Scalar(src: UnsafePointer<UInt8>, len: Int, at index: Int) -> Int {
+        let b0 = src[index]
+        let scalar: UInt32
+        let nextIndex: Int
+        if b0 >= 0xC2 && b0 <= 0xDF && index &+ 1 < len {
+            scalar = (UInt32(b0 & 0x1F) &<< 6) | UInt32(src[index &+ 1] & 0x3F)
+            nextIndex = index &+ 2
+        } else if b0 >= 0xE0 && b0 <= 0xEF && index &+ 2 < len {
+            scalar = (UInt32(b0 & 0x0F) &<< 12)
+                | (UInt32(src[index &+ 1] & 0x3F) &<< 6)
+                | UInt32(src[index &+ 2] & 0x3F)
+            nextIndex = index &+ 3
+        } else if b0 >= 0xF0 && b0 <= 0xF4 && index &+ 3 < len {
+            scalar = (UInt32(b0 & 0x07) &<< 18)
+                | (UInt32(src[index &+ 1] & 0x3F) &<< 12)
+                | (UInt32(src[index &+ 2] & 0x3F) &<< 6)
+                | UInt32(src[index &+ 3] & 0x3F)
+            nextIndex = index &+ 4
+        } else {
+            scalar = 0xFFFD
+            nextIndex = index &+ 1
+        }
+
+        if scalar <= 0xFFFF {
+            writeUnicodeEscapeUnit(UInt16(truncatingIfNeeded: scalar))
+        } else {
+            let adj = scalar &- 0x10000
+            let hi = UInt16(0xD800 &+ (adj >> 10))
+            let lo = UInt16(0xDC00 &+ (adj & 0x3FF))
+            writeUnicodeEscapeUnit(hi)
+            writeUnicodeEscapeUnit(lo)
+        }
+        return nextIndex
     }
 
     @usableFromInline
@@ -590,10 +697,13 @@ struct RawJSONBuffer {
 public final class DirectJSONWriter {
     @usableFromInline var raw: RawJSONBuffer
 
+    /// Whether forward slashes (`/`) are escaped as `\/`.
     public var escapeSlashes: Bool { raw.escapeSlashes }
+    /// Whether non-ASCII Unicode scalars are escaped as `\uXXXX` (and UTF-16 surrogate pairs).
+    public var escapeUnicode: Bool { raw.escapeUnicode }
 
-    public init(initialCapacity: Int = 4096, escapeSlashes: Bool = false) {
-        self.raw = RawJSONBuffer(initialCapacity: initialCapacity, escapeSlashes: escapeSlashes)
+    public init(initialCapacity: Int = 4096, escapeSlashes: Bool = false, escapeUnicode: Bool = false) {
+        self.raw = RawJSONBuffer(initialCapacity: initialCapacity, escapeSlashes: escapeSlashes, escapeUnicode: escapeUnicode)
     }
 
     deinit {
@@ -702,8 +812,12 @@ public final class DirectJSONWriter {
 
 extension JSONValue {
     /// Serializes this `JSONValue` directly to UTF-8 JSON bytes without `JSONEncoder`.
-    public func encodeDirect(sortedKeys: Bool = false, escapeSlashes: Bool = false) throws -> Data {
-        var raw = RawJSONBuffer(initialCapacity: 512, escapeSlashes: escapeSlashes)
+    public func encodeDirect(
+        sortedKeys: Bool = false,
+        escapeSlashes: Bool = false,
+        escapeUnicode: Bool = false
+    ) throws -> Data {
+        var raw = RawJSONBuffer(initialCapacity: 512, escapeSlashes: escapeSlashes, escapeUnicode: escapeUnicode)
         defer { raw.deallocate() }
         try raw.writeJSONValue(self, sortedKeys: sortedKeys)
         return raw.finishData()

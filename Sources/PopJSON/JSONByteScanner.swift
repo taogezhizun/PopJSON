@@ -1,3 +1,10 @@
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 import Foundation
 
 /// Shared low-level UTF-8, SWAR ASCII, RFC 8259 escape/number validation, and
@@ -650,5 +657,138 @@ enum JSONByteScanner {
             dst[pos &+ 3] = UInt8(0x80 | (v & 0x3F))
             return pos &+ 4
         }
+    }
+
+    /// Decodes pre-validated RFC 8259 JSON string content bytes (excluding outer quotes)
+    /// into `dst` (which must have capacity `>= length`) using bulk `memchr`/`memcpy`,
+    /// returning the decoded UTF-8 byte count.
+    @inline(__always)
+    static func unescapeValidatedJSONString(
+        src: UnsafePointer<UInt8>,
+        length: Int,
+        into dst: UnsafeMutablePointer<UInt8>
+    ) -> Int {
+        var outLen = 0
+        var i = 0
+        let rawSrc = UnsafeRawPointer(src)
+
+        while i < length {
+            if let slashPtr = memchr(rawSrc.advanced(by: i), 0x5C, length &- i) {
+                let slashOffset = rawSrc.distance(to: slashPtr)
+                let plainLen = slashOffset &- i
+                if plainLen > 0 {
+                    memcpy(dst.advanced(by: outLen), src.advanced(by: i), plainLen)
+                    outLen &+= plainLen
+                }
+                i = slashOffset &+ 1
+                guard i < length else { break }
+                let esc = src[i]
+                i &+= 1
+                switch esc {
+                case 0x22: dst[outLen] = 0x22; outLen &+= 1
+                case 0x5C: dst[outLen] = 0x5C; outLen &+= 1
+                case 0x2F: dst[outLen] = 0x2F; outLen &+= 1
+                case 0x62: dst[outLen] = 0x08; outLen &+= 1
+                case 0x66: dst[outLen] = 0x0C; outLen &+= 1
+                case 0x6E: dst[outLen] = 0x0A; outLen &+= 1
+                case 0x72: dst[outLen] = 0x0D; outLen &+= 1
+                case 0x74: dst[outLen] = 0x09; outLen &+= 1
+                case 0x75:
+                    guard i &+ 4 <= length else { break }
+                    let unit = parseHex4Unchecked(bytes: src, at: i)
+                    i &+= 4
+                    if unit >= 0xD800 && unit <= 0xDBFF,
+                       i &+ 6 <= length,
+                       src[i] == 0x5C,
+                       src[i &+ 1] == 0x75 {
+                        i &+= 2
+                        let low = parseHex4Unchecked(bytes: src, at: i)
+                        i &+= 4
+                        let scalarValue = 0x10000 &+ ((UInt32(unit &- 0xD800) &<< 10) | UInt32(low &- 0xDC00))
+                        outLen = writeUTF8Scalar(scalarValue, to: dst, at: outLen)
+                    } else {
+                        outLen = writeUTF8Scalar(UInt32(unit), to: dst, at: outLen)
+                    }
+                default:
+                    dst[outLen] = esc
+                    outLen &+= 1
+                }
+            } else {
+                let rem = length &- i
+                memcpy(dst.advanced(by: outLen), src.advanced(by: i), rem)
+                outLen &+= rem
+                break
+            }
+        }
+        return outLen
+    }
+
+    /// Skips a quoted JSON string in compact (whitespace-free) JSON starting at its
+    /// opening `"`, returning the byte offset immediately after the closing `"` and
+    /// whether any `\` escape sequence was encountered.
+    @inline(__always)
+    static func skipCompactJSONString(
+        in buf: UnsafePointer<UInt8>,
+        from start: Int,
+        limit: Int
+    ) -> (end: Int, hasEscapes: Bool) {
+        var i = start &+ 1
+        var hasEscapes = false
+        while i < limit {
+            let b = buf[i]
+            if b == 0x22 {
+                return (i &+ 1, hasEscapes)
+            }
+            if b == 0x5C {
+                hasEscapes = true
+                if i &+ 2 <= limit {
+                    i &+= 2
+                    continue
+                }
+                return (limit, true)
+            }
+            i &+= 1
+        }
+        return (i, hasEscapes)
+    }
+
+    /// Skips a single JSON value in compact (whitespace-free) JSON starting at `start`,
+    /// returning the byte offset immediately after the value.
+    @inline(__always)
+    static func skipCompactJSONValue(
+        in buf: UnsafePointer<UInt8>,
+        from start: Int,
+        limit: Int
+    ) -> Int {
+        guard start < limit else { return start }
+        let first = buf[start]
+        if first == 0x22 {
+            return skipCompactJSONString(in: buf, from: start, limit: limit).end
+        }
+        if first == 0x7B || first == 0x5B {
+            var depth = 1
+            var i = start &+ 1
+            while i < limit && depth > 0 {
+                let b = buf[i]
+                if b == 0x22 {
+                    i = skipCompactJSONString(in: buf, from: i, limit: limit).end
+                    continue
+                }
+                if b == 0x7B || b == 0x5B {
+                    depth &+= 1
+                } else if b == 0x7D || b == 0x5D {
+                    depth &-= 1
+                }
+                i &+= 1
+            }
+            return i
+        }
+        var i = start &+ 1
+        while i < limit {
+            let b = buf[i]
+            if b == 0x2C || b == 0x7D || b == 0x5D { break }
+            i &+= 1
+        }
+        return i
     }
 }
