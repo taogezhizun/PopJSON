@@ -45,6 +45,8 @@ import Testing
             "_a", "a_", "_FOO_BAR_",
             "a_b-c", "a_b.c", "a_b's",
             "café_au_lait", "foo_über", "α_β", "a_ß", "a_ǆ", "a_ABc",
+            "user_中文name", "user_a東京ID", "user_אבname", "user_ǄValue", "user_aⅠbc",
+            "user_aⒶbc", "user_aʼb", "user_a’b", "user_a·b", "user_a\u{200D}b",
             "a_éÉ", "é_É", "a_1-b", "a_foo-bar", "a_foo.bar", "a_foo/bar",
             "a__b__c", "A_B_C", "_A_B_", "a_bC_dE", "a_iOS", "a_URL",
             String(repeating: "long_segment_", count: 30) + "tail",
@@ -69,6 +71,26 @@ import Testing
         #expect(try foundDec.decode(EscapedTarget.self, from: escapedData) == EscapedTarget(firstName: "Ada"))
     }
 
+    @Test func snakeCaseKeepsDistinctMixedScriptKeys() throws {
+        struct Payload: Decodable, Equatable {
+            let user中文Name: String?
+            let user中文name: String?
+        }
+
+        // If 文 continues the preceding word, both keys map to user中文name
+        // and the second value is silently discarded.
+        let data = Data(#"{"user_\u4e2d\u6587name":"Ada","user中文name":"Grace"}"#.utf8)
+        var pop = PopJSONDecoder()
+        pop.keyDecodingStrategy = .convertFromSnakeCase
+        let foundation = JSONDecoder()
+        foundation.keyDecodingStrategy = .convertFromSnakeCase
+
+        let expected = try foundation.decode(Payload.self, from: data)
+        #expect(expected == Payload(user中文Name: "Ada", user中文name: "Grace"))
+        #expect(try pop.decode(Payload.self, from: data) == expected)
+        #expect(try PopJSONDocument(data: data).decode(Payload.self, using: pop) == expected)
+    }
+
     @Test func snakeCaseKeyEncodingMatchesFoundation() throws {
         let cases = [
             "", "_", "__", "___", "a", "A", "AB", "Ab", "aB", "camelCase",
@@ -79,6 +101,8 @@ import Testing
             "A_b", "ABC_d", "AB1c", "FOO_bar", "A1b", "A__b", "AB_cd", "a_B", "aB_c",
             "HTTP2Client", "URL2String", "aBC1d",
             "caféAuLait", "überDriver", "myJSONValue", "ipAddress", "iOSVersion", "macOS26",
+            "userǅvalue", "userᾈVal", "aⅠbc", "aⒶbc", "aᵀbc", "aBⅰd", "aBⓐd",
+            "userA\u{345}b", "userE\u{301}mail",
             "éÉ", "Éé", "ÉÉé", "ßA", "Aß", "a-B", "URL_String", "aB-c", "AB-c", "a_B_c",
             "foo1Bar", "foo1BAR", "foo1BARbaz", "X", "XY", "XYZ", "XYZ1",
             "1X", "1XY", "1XYz", "ÄÖÜa", "caféBar",
