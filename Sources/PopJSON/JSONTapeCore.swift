@@ -21,10 +21,18 @@ internal enum TapeTag: UInt8 {
 
 /// Compact 12-byte tape token (4-byte aligned, zero padding).
 /// - `.string`: `flags` bit 0 = hasEscapes, `aux` = firstByte | (lastByte << 8), `a` = start, `b` = length.
-/// - `.number`: `flags` bit 0 = isFloat, `a` = start, `b` = length.
+/// - `.number`: `flags` = `NumberFlags` (`0` int, `1` float, `2` +Infinity, `3` -Infinity, `4` NaN), `a` = start, `b` = length.
 /// - `.object`: `aux` = 16-bit key bloom filter (`0xFFFF` if any escaped key), `a` = memberCount, `b` = endIndex.
 /// - `.array`: `a` = elementCount, `b` = endIndex.
 internal struct TapeEntry {
+    internal enum NumberFlags {
+        static let integer: UInt8 = 0
+        static let float: UInt8 = 1
+        static let positiveInfinity: UInt8 = 2
+        static let negativeInfinity: UInt8 = 3
+        static let nan: UInt8 = 4
+    }
+
     var tag: TapeTag
     var flags: UInt8
     var aux: UInt16
@@ -582,7 +590,8 @@ internal enum TapeReader {
     /// Parses an exact `Int64` from a validated `.number` entry.
     @inline(__always)
     static func parseInt64(base: UnsafePointer<UInt8>, entry: TapeEntry) -> Int64? {
-        if entry.flags != 0 {
+        if entry.flags != TapeEntry.NumberFlags.integer {
+            guard entry.flags == TapeEntry.NumberFlags.float else { return nil }
             let start = Int(entry.a)
             let end = start &+ Int(entry.b)
             guard let (isNeg, mag) = JSONByteScanner.parseExactDecimalMagnitude(bytes: base, start: start, end: end) else {
@@ -614,7 +623,8 @@ internal enum TapeReader {
     /// Parses an exact `UInt64` from a validated `.number` entry.
     @inline(__always)
     static func parseUInt64(base: UnsafePointer<UInt8>, entry: TapeEntry) -> UInt64? {
-        if entry.flags != 0 {
+        if entry.flags != TapeEntry.NumberFlags.integer {
+            guard entry.flags == TapeEntry.NumberFlags.float else { return nil }
             let start = Int(entry.a)
             let end = start &+ Int(entry.b)
             guard let (isNeg, mag) = JSONByteScanner.parseExactDecimalMagnitude(bytes: base, start: start, end: end) else {
@@ -651,7 +661,8 @@ internal enum TapeReader {
         base: UnsafePointer<UInt8>,
         entry: TapeEntry
     ) -> (isNegative: Bool, magnitude: UInt128)? {
-        if entry.flags != 0 {
+        if entry.flags != TapeEntry.NumberFlags.integer {
+            guard entry.flags == TapeEntry.NumberFlags.float else { return nil }
             let start = Int(entry.a)
             let end = start &+ Int(entry.b)
             return JSONByteScanner.parseExactDecimalMagnitude128(bytes: base, start: start, end: end)
@@ -788,9 +799,32 @@ internal enum TapeReader {
         )
     }
 
+    @inline(never)
+    private static func parseNonFiniteDouble(flags: UInt8) -> Double? {
+        switch flags {
+        case TapeEntry.NumberFlags.positiveInfinity: return .infinity
+        case TapeEntry.NumberFlags.negativeInfinity: return -.infinity
+        case TapeEntry.NumberFlags.nan: return .nan
+        default: return nil
+        }
+    }
+
+    @inline(never)
+    private static func parseNonFiniteFloat(flags: UInt8) -> Float? {
+        switch flags {
+        case TapeEntry.NumberFlags.positiveInfinity: return .infinity
+        case TapeEntry.NumberFlags.negativeInfinity: return -.infinity
+        case TapeEntry.NumberFlags.nan: return .nan
+        default: return nil
+        }
+    }
+
     /// Parses an exact single-rounding IEEE-754 `Double` from a validated `.number` entry.
     @inline(__always)
     static func parseDouble(base: UnsafePointer<UInt8>, entry: TapeEntry) -> Double? {
+        if entry.flags > TapeEntry.NumberFlags.float {
+            return parseNonFiniteDouble(flags: entry.flags)
+        }
         let dec = scanDecimalComponents(base: base, entry: entry)
         return try? JSONByteScanner.finalizeDouble(
             bytes: base,
@@ -808,6 +842,9 @@ internal enum TapeReader {
     /// Parses an exact single-rounding IEEE-754 `Float` from a validated `.number` entry.
     @inline(__always)
     static func parseFloat(base: UnsafePointer<UInt8>, entry: TapeEntry) -> Float? {
+        if entry.flags > TapeEntry.NumberFlags.float {
+            return parseNonFiniteFloat(flags: entry.flags)
+        }
         let dec = scanDecimalComponents(base: base, entry: entry)
         return try? JSONByteScanner.finalizeFloat(
             bytes: base,
@@ -825,6 +862,7 @@ internal enum TapeReader {
     /// Parses a `Decimal` from a validated `.number` entry.
     @inline(never)
     static func parseDecimal(base: UnsafePointer<UInt8>, entry: TapeEntry) -> Decimal? {
+        guard entry.flags <= TapeEntry.NumberFlags.float else { return nil }
         let str = String(
             decoding: UnsafeBufferPointer(start: base.advanced(by: Int(entry.a)), count: Int(entry.b)),
             as: UTF8.self
@@ -942,7 +980,7 @@ internal enum TapeReader {
         case .boolTrue:
             return .bool(true)
         case .number:
-            guard let num = parseDouble(base: base, entry: entry) else {
+            guard let num = parseDouble(base: base, entry: entry), num.isFinite else {
                 throw DirectJSONError.invalidNumber(offset: Int(entry.a))
             }
             return .number(num)

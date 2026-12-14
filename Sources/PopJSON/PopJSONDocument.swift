@@ -30,35 +30,52 @@ public struct PopJSONDocument: Sendable, CustomDebugStringConvertible {
 
     internal let storage: PopJSONDocumentStorage
 
-    /// Parses a UTF-8 JSON payload from `Data` into an immutable lazy document.
-    public init(data: Data, maxDepth: Int = DirectJSONParser.defaultMaxDepth) throws {
+    /// Parses a UTF-8 JSON (or JSON5 when `allowsJSON5` is `true`) payload from `Data`
+    /// into an immutable lazy document.
+    public init(
+        data: Data,
+        maxDepth: Int = DirectJSONParser.defaultMaxDepth,
+        allowsJSON5: Bool = false
+    ) throws {
         self.storage = try data.withUnsafeBytes { raw in
             try PopJSONDocumentStorage.parse(
                 bytes: raw.baseAddress?.assumingMemoryBound(to: UInt8.self),
                 count: raw.count,
-                maxDepth: maxDepth
+                maxDepth: maxDepth,
+                allowsJSON5: allowsJSON5
             )
         }
     }
 
-    /// Parses a UTF-8 JSON payload from raw bytes into an immutable lazy document.
-    public init(bytes: UnsafeRawBufferPointer, maxDepth: Int = DirectJSONParser.defaultMaxDepth) throws {
+    /// Parses a UTF-8 JSON (or JSON5 when `allowsJSON5` is `true`) payload from raw bytes
+    /// into an immutable lazy document.
+    public init(
+        bytes: UnsafeRawBufferPointer,
+        maxDepth: Int = DirectJSONParser.defaultMaxDepth,
+        allowsJSON5: Bool = false
+    ) throws {
         self.storage = try PopJSONDocumentStorage.parse(
             bytes: bytes.baseAddress?.assumingMemoryBound(to: UInt8.self),
             count: bytes.count,
-            maxDepth: maxDepth
+            maxDepth: maxDepth,
+            allowsJSON5: allowsJSON5
         )
     }
 
-    /// Parses a JSON payload directly from a Swift `String`'s UTF-8 storage without
-    /// allocating an intermediate `Data`.
-    public init(utf8 string: String, maxDepth: Int = DirectJSONParser.defaultMaxDepth) throws {
+    /// Parses a JSON (or JSON5 when `allowsJSON5` is `true`) payload directly from a Swift
+    /// `String`'s UTF-8 storage without allocating an intermediate `Data`.
+    public init(
+        utf8 string: String,
+        maxDepth: Int = DirectJSONParser.defaultMaxDepth,
+        allowsJSON5: Bool = false
+    ) throws {
         var copy = string
         self.storage = try copy.withUTF8 { utf8 in
             try PopJSONDocumentStorage.parse(
                 bytes: utf8.baseAddress,
                 count: utf8.count,
-                maxDepth: maxDepth
+                maxDepth: maxDepth,
+                allowsJSON5: allowsJSON5
             )
         }
     }
@@ -561,7 +578,8 @@ internal final class PopJSONDocumentStorage: @unchecked Sendable {
     static func parse(
         bytes rawBytes: UnsafePointer<UInt8>?,
         count: Int,
-        maxDepth: Int
+        maxDepth: Int,
+        allowsJSON5: Bool = false
     ) throws -> PopJSONDocumentStorage {
         guard count > 0, let src = rawBytes else {
             throw DirectJSONError.emptyInput
@@ -569,6 +587,19 @@ internal final class PopJSONDocumentStorage: @unchecked Sendable {
         guard count < Int(Int32.max) else {
             throw DecodingError.dataCorrupted(
                 .init(codingPath: [], debugDescription: "JSON payload exceeds maximum supported size (2 GiB)")
+            )
+        }
+        if allowsJSON5 {
+            let built = try JSON5TapeBuilder.buildOwned(
+                bytes: src,
+                count: count,
+                maxDepth: maxDepth
+            )
+            return PopJSONDocumentStorage(
+                bytes: built.bytes,
+                byteCount: built.byteCount,
+                entries: built.entries,
+                entryCount: built.entryCount
             )
         }
         let (entries, entryCount) = try TapeBuilder.buildOwned(

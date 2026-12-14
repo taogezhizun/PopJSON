@@ -94,6 +94,10 @@ public struct PopJSONDecoder: Sendable {
     private var optionFlags: DecoderOptionFlags = []
     private var fastDateTag: FastDateStrategyTag = .deferredToDate
     private var fastDataTag: FastDataStrategyTag = .base64
+    /// Enables JSON5 1.0.0 syntax (comments, trailing commas, single-quoted strings,
+    /// unquoted ES5 identifier keys, hex integers, leading/trailing decimal points,
+    /// explicit `+`, and `Infinity`/`NaN`). Defaults to `false` (strict RFC 8259).
+    public var allowsJSON5: Bool = false
     public var maxDepth: Int = DirectJSONParser.defaultMaxDepth
 
     /// The strategy to use in decoding dates. Defaults to `.deferredToDate`.
@@ -245,6 +249,9 @@ public struct PopJSONDecoder: Sendable {
     public init() {}
 
     public func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        if allowsJSON5 {
+            return try decodeJSON5(type, from: data)
+        }
         if type == JSONValue.self {
             return try DirectJSONParser.parseFirstKeyWins(JSONValue.self, from: data, maxDepth: maxDepth) as! T
         }
@@ -271,6 +278,32 @@ public struct PopJSONDecoder: Sendable {
             fastDateTag: fastDateTag,
             fastDataTag: fastDataTag,
             maxDepth: maxDepth
+        )
+    }
+
+    @inline(never)
+    private func decodeJSON5<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+        let built = try data.withUnsafeBytes { raw in
+            guard !raw.isEmpty, let rawBase = raw.baseAddress else {
+                throw DirectJSONError.emptyInput
+            }
+            return try JSON5TapeBuilder.buildOwned(
+                bytes: rawBase.assumingMemoryBound(to: UInt8.self),
+                count: raw.count,
+                maxDepth: maxDepth
+            )
+        }
+        defer {
+            free(built.entries)
+            free(built.bytes)
+        }
+        return try decode(
+            type,
+            fromPrebuiltTape: built.bytes,
+            byteCount: built.byteCount,
+            entries: built.entries,
+            entryCount: built.entryCount,
+            rootIndex: 0
         )
     }
 
@@ -1380,7 +1413,7 @@ private struct JSONTape {
         return value
     }
 
-    mutating func decodeJSONValue(at index: Int) throws -> JSONValue {
+    mutating func decodeJSONValue(at index: Int, pathNode: Int32 = -1) throws -> JSONValue {
         let entry = entries[index]
         switch entry.tag {
         case .null:
@@ -1390,9 +1423,13 @@ private struct JSONTape {
         case .boolTrue:
             return .bool(true)
         case .number:
-            return .number(try decodeDouble(at: index))
+            let num = try decodeDouble(at: index, pathNode: pathNode)
+            guard num.isFinite else {
+                throw numberDataCorrupted(Double.self, at: index, pathNode: pathNode, leafStep: .none)
+            }
+            return .number(num)
         case .string:
-            return .string(try decodeString(at: index))
+            return .string(try decodeString(at: index, pathNode: pathNode))
         case .array:
             let count = Int(entry.a)
             let endIndex = Int(entry.b)
@@ -1400,7 +1437,7 @@ private struct JSONTape {
             result.reserveCapacity(count)
             var cur = index &+ 1
             while cur < endIndex {
-                result.append(try decodeJSONValue(at: cur))
+                result.append(try decodeJSONValue(at: cur, pathNode: pathNode))
                 cur = nextIndex(after: cur)
             }
             return .array(result)
@@ -1410,9 +1447,9 @@ private struct JSONTape {
             var dict: [String: JSONValue] = Dictionary(minimumCapacity: count)
             var cur = index &+ 1
             while cur < endIndex {
-                let key = try decodeString(at: cur)
+                let key = try decodeString(at: cur, pathNode: pathNode)
                 let valIdx = cur &+ 1
-                let val = try decodeJSONValue(at: valIdx)
+                let val = try decodeJSONValue(at: valIdx, pathNode: pathNode)
                 if let existing = dict.updateValue(val, forKey: key) {
                     dict[key] = existing
                 }
@@ -1645,7 +1682,7 @@ private struct PopTapeDecoder: Decoder {
         switch tag {
         case .object:
             if type == JSONValue.self {
-                return try tape.pointee.decodeJSONValue(at: idx) as! T
+                return try tape.pointee.decodeJSONValue(at: idx, pathNode: pathNode) as! T
             }
             if type == [String: JSONValue].self {
                 return try decodeJSONValueDictionary(at: idx) as! T
@@ -1655,7 +1692,7 @@ private struct PopTapeDecoder: Decoder {
             }
         case .array:
             if type == JSONValue.self {
-                return try tape.pointee.decodeJSONValue(at: idx) as! T
+                return try tape.pointee.decodeJSONValue(at: idx, pathNode: pathNode) as! T
             }
             if type == [JSONValue].self {
                 return try decodeJSONValueArray(at: idx) as! T
@@ -1713,7 +1750,11 @@ private struct PopTapeDecoder: Decoder {
                 }
             }
             if type == JSONValue.self {
-                return JSONValue.number(try tape.pointee.decodeDouble(at: idx, pathNode: pathNode)) as! T
+                let num = try tape.pointee.decodeDouble(at: idx, pathNode: pathNode)
+                guard num.isFinite else {
+                    throw tape.pointee.numberDataCorrupted(Double.self, at: idx, pathNode: pathNode, leafStep: .none)
+                }
+                return JSONValue.number(num) as! T
             }
             if type == Date.self {
                 return try decodeNumericDate(at: idx) as! T
@@ -1919,7 +1960,7 @@ private struct PopTapeDecoder: Decoder {
         var cur = idx &+ 1
         let end = Int(entry.b)
         while cur < end {
-            out.append(try tape.pointee.decodeJSONValue(at: cur))
+            out.append(try tape.pointee.decodeJSONValue(at: cur, pathNode: pathNode))
             cur = tape.pointee.nextIndex(after: cur)
         }
         return out
@@ -1931,9 +1972,9 @@ private struct PopTapeDecoder: Decoder {
         var cur = idx &+ 1
         let end = Int(entry.b)
         while cur < end {
-            let k = try tape.pointee.decodeString(at: cur)
+            let k = try tape.pointee.decodeString(at: cur, pathNode: pathNode)
             let vIdx = cur &+ 1
-            let val = try tape.pointee.decodeJSONValue(at: vIdx)
+            let val = try tape.pointee.decodeJSONValue(at: vIdx, pathNode: pathNode)
             if let existing = out.updateValue(val, forKey: k) {
                 out[k] = existing
             }

@@ -20,7 +20,7 @@ PopJSON is designed from the ground up for Swift value types and Swift's ABI. **
   2. **Read-Only Lazy DOM (`PopJSONDocument`)**: Zero-bridging, `Sendable` tape-backed DOM for fast sparse reads, RFC 6901 JSON Pointer (`doc[pointer: "/a~1b/0"]`), zero-copy UTF-8 string/number inspection, lossless `compactJSONData()`, and zero-reparse subtree `Codable` decoding (**up to 2.10 GB/s** parse-only, **2.04 GB/s** sparse access).
   3. **Schemaless AST & JSONL**: `JSONValue`, `DirectJSONTree`, `DirectJSONLines`, plus in-memory `JSONValueEncoder` / `JSONValueDecoder` (**418–664 MB/s**).
   4. **Single-Pass Cursor & Streaming Writer**: `DirectJSONParser` & `DirectJSONWriter` for hot paths that bypass `Codable` containers entirely (**up to 1.91 GB/s** sparse / **1.39 GB/s** full decode).
-- **Strict RFC 8259 & UTF-8 compliance**: Full UTF-8 sequence validation, surrogate-pair handling, unescaped control-character rejection, configurable nesting depth limit, and bit-exact IEEE-754 float round-tripping.
+- **Strict RFC 8259 & UTF-8 compliance (plus opt-in JSON5 1.0.0)**: Full UTF-8 sequence validation, surrogate-pair handling, unescaped control-character rejection, configurable nesting depth limit, and bit-exact IEEE-754 float round-tripping by default; opt-in `allowsJSON5` (`PopJSONDecoder.allowsJSON5` and `PopJSONDocument(..., allowsJSON5: true)`) runs through an isolated single-pass JSON5 1.0.0 scanner with zero impact on strict RFC 8259 hot paths.
 
 ---
 
@@ -378,12 +378,12 @@ let roundTripped = try JSONValueDecoder().decode(MyType.self, from: ast)
 - **`outputFormatting`**: `.prettyPrinted` (4-space indent), `.indentationTwoSpaces` (2-space indent, implies pretty-printing), `.sortedKeys` (lexicographic by unescaped UTF-8 code units), `.escapeSlashes`, `.escapeUnicode` (`\uXXXX` / UTF-16 surrogate pairs for non-ASCII scalars), and `.newlineAtEnd`.
 - **`nonConformingFloatDecodingStrategy` / `nonConformingFloatEncodingStrategy`**: `.throw` and `.convertFromString` / `.convertToString`.
 - **`dateDecodingStrategy` / `dateEncodingStrategy` & `dataDecodingStrategy` / `dataEncodingStrategy`**: `.deferredToDate`, `.secondsSince1970`, `.millisecondsSince1970`, `.iso8601` (pure-Swift fast path), `.base64` (pure-Swift fast path), `.deferredToData`, and `.custom`.
+- **`allowsJSON5`** (`PopJSONDecoder.allowsJSON5` and `PopJSONDocument(..., allowsJSON5: true)`, default `false`): Opt-in JSON5 1.0.0 reading via an isolated single-pass scanner (`//` & `/* */` comments, trailing commas, single-quoted strings, line continuations, `\xHH`/`\v`/`\0`/identity escapes, unquoted ES5 Unicode identifier keys, hex integers, leading/trailing decimal points, explicit `+`, UTF-8 BOM/ES5 whitespace, and `Infinity`/`NaN`) with zero runtime cost when disabled.
 - **`userInfo`**: `[CodingUserInfoKey: any Sendable]`, propagated across all containers and `superDecoder` / `superEncoder` boundaries while preserving strict Swift 6 `Sendable` conformance.
 
 Intentional differences and out-of-scope features compared to `Foundation.JSONDecoder` / `JSONEncoder`:
 
 - `.formatted(DateFormatter)` (non-`Sendable` / ICU `NSFormatter` dependency; use `.custom` for custom date formatting)
-- JSON5 extensions (comments, trailing commas, unquoted keys)
 - Non-LIFO interleaved multi-container writes in custom `Encodable.encode(to:)` implementations (throws `EncodingError` rather than emitting invalid JSON; sequential same-type containers on the same `Encoder`, duplicate keyed writes via last-write-wins, and reopening an existing nested container for the same key merge like `Foundation.JSONEncoder` — for tight loops, hold the nested container once rather than reopening it on every iteration; top-level `Encodable`s that encode nothing throw `EncodingError.invalidValue`, while nested and synthesized empty structs emit `{}`)
 - `JSONSerialization`-style Objective-C `Any`/`NSNumber` bridging
 - **128-bit integers (`Int128` / `UInt128`)**: Full exact round-trip support on `PopJSONEncoder`, `PopJSONDecoder`, and `PopJSONDocument` (`int128Value` / `uint128Value`, macOS 15+ / iOS 18+); the `Double`-backed `JSONValue` AST retains IEEE-754 53-bit integer precision.
