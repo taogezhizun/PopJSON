@@ -47,6 +47,7 @@ import Testing
             "café_au_lait", "foo_über", "α_β", "a_ß", "a_ǆ", "a_ABc",
             "user_中文name", "user_a東京ID", "user_אבname", "user_ǄValue", "user_aⅠbc",
             "user_aⒶbc", "user_aʼb", "user_a’b", "user_a·b", "user_a\u{200D}b",
+            "a_b^c", "a_b`c", "a_b''c", "a_'b", "a_b\u{20DD}c",
             "a_éÉ", "é_É", "a_1-b", "a_foo-bar", "a_foo.bar", "a_foo/bar",
             "a__b__c", "A_B_C", "_A_B_", "a_bC_dE", "a_iOS", "a_URL",
             String(repeating: "long_segment_", count: 30) + "tail",
@@ -102,7 +103,7 @@ import Testing
             "HTTP2Client", "URL2String", "aBC1d",
             "caféAuLait", "überDriver", "myJSONValue", "ipAddress", "iOSVersion", "macOS26",
             "userǅvalue", "userᾈVal", "aⅠbc", "aⒶbc", "aᵀbc", "aBⅰd", "aBⓐd",
-            "userA\u{345}b", "userE\u{301}mail",
+            "userA\u{345}b", "userE\u{301}mail", "xA\u{0600}b", "\u{0600}Ab", "x\u{0600}Ab",
             "éÉ", "Éé", "ÉÉé", "ßA", "Aß", "a-B", "URL_String", "aB-c", "AB-c", "a_B_c",
             "foo1Bar", "foo1BAR", "foo1BARbaz", "X", "XY", "XYZ", "XYZ1",
             "1X", "1XY", "1XYz", "ÄÖÜa", "caféBar",
@@ -120,6 +121,18 @@ import Testing
             let popDict = try PopJSONDecoder().decode([String: Int].self, from: popData)
             let foundDict = try JSONDecoder().decode([String: Int].self, from: foundData)
             #expect(popDict == foundDict, "Mismatch for key \(swiftKey.debugDescription): pop=\(popDict) found=\(foundDict)")
+        }
+    }
+
+    @Test func snakeCasePreservesPrependClustersAtAdjacentCaseMatches() throws {
+        // Use explicit expectations here. Foundation can trap on this input.
+        var encoder = PopJSONEncoder()
+        encoder.keyEncodingStrategy = .convertToSnakeCase
+        for prefix in ["\u{0600}", "\u{0600}\u{0600}", "\u{110BD}"] {
+            let input = "x\(prefix)A\(prefix)b"
+            let data = try encoder.encode(DynamicKeyProbe([input: 1]))
+            let decoded = try PopJSONDecoder().decode([String: Int].self, from: data)
+            #expect(decoded == ["x_\(prefix)a\(prefix)b": 1])
         }
     }
 

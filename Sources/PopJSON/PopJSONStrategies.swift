@@ -385,22 +385,33 @@ internal enum PopJSONKeyTransform {
             }) else {
                 break
             }
-            words.append(wordStart..<upperIdx)
             let afterUpper = stringKey.index(after: upperIdx)
             guard afterUpper < stringKey.endIndex,
-                  let lowerIdx = scalars[afterUpper...].firstIndex(where: { $0.properties.generalCategory == .lowercaseLetter }) else {
+                  let lowerIdx = scalars[afterUpper...].firstIndex(where: {
+                      $0.properties.generalCategory == .lowercaseLetter
+                  }) else {
+                words.append(wordStart..<upperIdx)
                 wordStart = upperIdx
                 break
             }
+
             if lowerIdx == afterUpper {
+                words.append(wordStart..<upperIdx)
                 wordStart = upperIdx
-                searchStart = stringKey.index(after: lowerIdx)
             } else {
+                // Scalar matches can fall inside grapheme clusters. With Prepend
+                // scalars before both letters, stepping back one Character lands
+                // before upperIdx. Keep that cluster intact instead of splitting it.
                 let beforeLower = stringKey.index(before: lowerIdx)
-                words.append(upperIdx..<beforeLower)
+                if beforeLower < upperIdx {
+                    words.append(wordStart..<beforeLower)
+                } else {
+                    words.append(wordStart..<upperIdx)
+                    words.append(upperIdx..<beforeLower)
+                }
                 wordStart = beforeLower
-                searchStart = stringKey.index(after: lowerIdx)
             }
+            searchStart = stringKey.index(after: lowerIdx)
         }
         words.append(wordStart..<stringKey.endIndex)
 
