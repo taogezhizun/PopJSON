@@ -20,7 +20,7 @@
 
   <!-- Header -->
   <text x="32" y="44" class="display" font-size="23" font-weight="600" letter-spacing="-0.4" fill="#1D1D1F">Official Public Fixtures</text>
-  <text x="32" y="67" class="text" font-size="13" fill="#6E6E73">nativejson-benchmark + Qwen3 tokenizer.json · Throughput (MB/s) &amp; speedup vs Foundation = 1.00× · arm64 macOS, Swift 6.4.4</text>
+  <text x="32" y="67" class="text" font-size="13" fill="#6E6E73">nativejson-benchmark + Qwen3 tokenizer.json · Throughput (MB/s) &amp; speedup vs Foundation = 1.00× · PopJSON 1.1.9, arm64 macOS, Swift 6.4.4</text>
 
   <!-- Minimal Apple legend -->
   <g transform="translate(32, 86)">
@@ -50,23 +50,23 @@
     <text x="20" y="88" class="text" font-size="12" font-weight="600" fill="#1D1D1F">PopJSONDecoder</text>
     <rect x="204" y="79" width="166" height="10" rx="5" fill="#F2F2F7"/>
     <rect x="204" y="79" width="166.0" height="10" rx="5" fill="url(#appleBlue)"/>
-    <text x="426" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#1D1D1F">336.8</text>
-    <text x="478" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#0071E3">5.71×</text>
+    <text x="426" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#1D1D1F">319.5</text>
+    <text x="478" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#0071E3">5.38×</text>
     <text x="20" y="122" class="text" font-size="12" font-weight="400" fill="#6E6E73">Foundation JSONDecoder</text>
     <rect x="204" y="113" width="166" height="10" rx="5" fill="#F2F2F7"/>
-    <rect x="204" y="113" width="29.0" height="10" rx="5" fill="#D1D1D6"/>
-    <text x="426" y="122" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">58.9</text>
+    <rect x="204" y="113" width="30.9" height="10" rx="5" fill="#D1D1D6"/>
+    <text x="426" y="122" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">59.4</text>
     <text x="478" y="122" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#86868B">1.00×</text>
     <text x="20" y="156" class="text" font-size="12" font-weight="400" fill="#6E6E73">YYJSONDecoder (.fast)</text>
     <rect x="204" y="147" width="166" height="10" rx="5" fill="#F2F2F7"/>
-    <rect x="204" y="147" width="18.5" height="10" rx="5" fill="#8E8E93"/>
-    <text x="426" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">37.6</text>
-    <text x="478" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#6E6E73">0.64×</text>
+    <rect x="204" y="147" width="20.3" height="10" rx="5" fill="#8E8E93"/>
+    <text x="426" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">39.0</text>
+    <text x="478" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#6E6E73">0.66×</text>
     <text x="20" y="190" class="text" font-size="12" font-weight="400" fill="#6E6E73">YYJSONDecoder (.lossless)</text>
     <rect x="204" y="181" width="166" height="10" rx="5" fill="#F2F2F7"/>
-    <rect x="204" y="181" width="17.1" height="10" rx="5" fill="#8E8E93"/>
-    <text x="426" y="190" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">34.7</text>
-    <text x="478" y="190" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#6E6E73">0.59×</text>
+    <rect x="204" y="181" width="18.0" height="10" rx="5" fill="#8E8E93"/>
+    <text x="426" y="190" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">34.6</text>
+    <text x="478" y="190" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#6E6E73">0.58×</text>
   </g>
   <g transform="translate(550, 116)">
     <rect x="0" y="0" width="498" height="226" rx="16" fill="#FFFFFF" stroke="#E5E5EA" stroke-width="1"/>
@@ -78,18 +78,18 @@
     <text x="20" y="88" class="text" font-size="12" font-weight="600" fill="#1D1D1F">PopJSONEncoder (Ryu)</text>
     <rect x="204" y="79" width="166" height="10" rx="5" fill="#F2F2F7"/>
     <rect x="204" y="79" width="166.0" height="10" rx="5" fill="url(#appleBlue)"/>
-    <text x="426" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#1D1D1F">660.8</text>
-    <text x="478" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#0071E3">5.53×</text>
+    <text x="426" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#1D1D1F">689.3</text>
+    <text x="478" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#0071E3">5.66×</text>
     <text x="20" y="122" class="text" font-size="12" font-weight="400" fill="#6E6E73">Foundation JSONEncoder</text>
     <rect x="204" y="113" width="166" height="10" rx="5" fill="#F2F2F7"/>
-    <rect x="204" y="113" width="30.0" height="10" rx="5" fill="#D1D1D6"/>
-    <text x="426" y="122" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">119.4</text>
+    <rect x="204" y="113" width="29.4" height="10" rx="5" fill="#D1D1D6"/>
+    <text x="426" y="122" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">121.9</text>
     <text x="478" y="122" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#86868B">1.00×</text>
     <text x="20" y="156" class="text" font-size="12" font-weight="400" fill="#6E6E73">YYJSONEncoder</text>
     <rect x="204" y="147" width="166" height="10" rx="5" fill="#F2F2F7"/>
-    <rect x="204" y="147" width="9.2" height="10" rx="5" fill="#8E8E93"/>
-    <text x="426" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">36.5</text>
-    <text x="478" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#6E6E73">0.31×</text>
+    <rect x="204" y="147" width="8.9" height="10" rx="5" fill="#8E8E93"/>
+    <text x="426" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">36.8</text>
+    <text x="478" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#6E6E73">0.30×</text>
   </g>
   <g transform="translate(32, 362)">
     <rect x="0" y="0" width="498" height="192" rx="16" fill="#FFFFFF" stroke="#E5E5EA" stroke-width="1"/>
@@ -101,17 +101,17 @@
     <text x="20" y="88" class="text" font-size="12" font-weight="600" fill="#1D1D1F">PopJSONDecoder</text>
     <rect x="204" y="79" width="166" height="10" rx="5" fill="#F2F2F7"/>
     <rect x="204" y="79" width="166.0" height="10" rx="5" fill="url(#appleBlue)"/>
-    <text x="426" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#1D1D1F">354.9</text>
-    <text x="478" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#0071E3">2.35×</text>
+    <text x="426" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#1D1D1F">344.4</text>
+    <text x="478" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#0071E3">2.30×</text>
     <text x="20" y="122" class="text" font-size="12" font-weight="400" fill="#6E6E73">YYJSONDecoder (.fast)</text>
     <rect x="204" y="113" width="166" height="10" rx="5" fill="#F2F2F7"/>
-    <rect x="204" y="113" width="89.1" height="10" rx="5" fill="#8E8E93"/>
-    <text x="426" y="122" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">190.4</text>
+    <rect x="204" y="113" width="90.7" height="10" rx="5" fill="#8E8E93"/>
+    <text x="426" y="122" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">188.2</text>
     <text x="478" y="122" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#6E6E73">1.26×</text>
     <text x="20" y="156" class="text" font-size="12" font-weight="400" fill="#6E6E73">Foundation JSONDecoder</text>
     <rect x="204" y="147" width="166" height="10" rx="5" fill="#F2F2F7"/>
-    <rect x="204" y="147" width="70.5" height="10" rx="5" fill="#D1D1D6"/>
-    <text x="426" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">150.7</text>
+    <rect x="204" y="147" width="72.3" height="10" rx="5" fill="#D1D1D6"/>
+    <text x="426" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">149.9</text>
     <text x="478" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#86868B">1.00×</text>
   </g>
   <g transform="translate(550, 362)">
@@ -124,17 +124,17 @@
     <text x="20" y="88" class="text" font-size="12" font-weight="600" fill="#1D1D1F">PopJSONEncoder</text>
     <rect x="204" y="79" width="166" height="10" rx="5" fill="#F2F2F7"/>
     <rect x="204" y="79" width="166.0" height="10" rx="5" fill="url(#appleBlue)"/>
-    <text x="426" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#1D1D1F">197.6</text>
-    <text x="478" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#0071E3">5.07×</text>
+    <text x="426" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#1D1D1F">188.2</text>
+    <text x="478" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#0071E3">4.78×</text>
     <text x="20" y="122" class="text" font-size="12" font-weight="400" fill="#6E6E73">YYJSONEncoder</text>
     <rect x="204" y="113" width="166" height="10" rx="5" fill="#F2F2F7"/>
-    <rect x="204" y="113" width="46.6" height="10" rx="5" fill="#8E8E93"/>
-    <text x="426" y="122" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">55.5</text>
-    <text x="478" y="122" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#6E6E73">1.42×</text>
+    <rect x="204" y="113" width="48.0" height="10" rx="5" fill="#8E8E93"/>
+    <text x="426" y="122" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">54.4</text>
+    <text x="478" y="122" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#6E6E73">1.38×</text>
     <text x="20" y="156" class="text" font-size="12" font-weight="400" fill="#6E6E73">Foundation JSONEncoder</text>
     <rect x="204" y="147" width="166" height="10" rx="5" fill="#F2F2F7"/>
-    <rect x="204" y="147" width="32.8" height="10" rx="5" fill="#D1D1D6"/>
-    <text x="426" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">39.0</text>
+    <rect x="204" y="147" width="34.8" height="10" rx="5" fill="#D1D1D6"/>
+    <text x="426" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">39.4</text>
     <text x="478" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#86868B">1.00×</text>
   </g>
   <g transform="translate(32, 574)">
@@ -144,20 +144,20 @@
     <text x="426" y="48" text-anchor="end" class="text" font-size="10.5" font-weight="500" fill="#86868B">MB/s</text>
     <text x="478" y="48" text-anchor="end" class="text" font-size="10.5" font-weight="500" fill="#86868B">vs Found.</text>
     <line x1="20" y1="60" x2="478" y2="60" stroke="#F2F2F7" stroke-width="1"/>
-    <text x="20" y="88" class="text" font-size="12" font-weight="600" fill="#1D1D1F">PopJSONDecoder</text>
+    <text x="20" y="88" class="text" font-size="12" font-weight="400" fill="#6E6E73">YYJSONDecoder (.fast)</text>
     <rect x="204" y="79" width="166" height="10" rx="5" fill="#F2F2F7"/>
-    <rect x="204" y="79" width="166.0" height="10" rx="5" fill="url(#appleBlue)"/>
-    <text x="426" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#1D1D1F">1,101</text>
-    <text x="478" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#0071E3">3.52×</text>
-    <text x="20" y="122" class="text" font-size="12" font-weight="400" fill="#6E6E73">YYJSONDecoder (.fast)</text>
+    <rect x="204" y="79" width="166.0" height="10" rx="5" fill="#8E8E93"/>
+    <text x="426" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">1,122</text>
+    <text x="478" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#6E6E73">3.49×</text>
+    <text x="20" y="122" class="text" font-size="12" font-weight="600" fill="#1D1D1F">PopJSONDecoder</text>
     <rect x="204" y="113" width="166" height="10" rx="5" fill="#F2F2F7"/>
-    <rect x="204" y="113" width="165.4" height="10" rx="5" fill="#8E8E93"/>
-    <text x="426" y="122" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">1,097</text>
-    <text x="478" y="122" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#6E6E73">3.50×</text>
+    <rect x="204" y="113" width="147.1" height="10" rx="5" fill="url(#appleBlue)"/>
+    <text x="426" y="122" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#1D1D1F">994.6</text>
+    <text x="478" y="122" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#0071E3">3.09×</text>
     <text x="20" y="156" class="text" font-size="12" font-weight="400" fill="#6E6E73">Foundation JSONDecoder</text>
     <rect x="204" y="147" width="166" height="10" rx="5" fill="#F2F2F7"/>
-    <rect x="204" y="147" width="47.2" height="10" rx="5" fill="#D1D1D6"/>
-    <text x="426" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">313.1</text>
+    <rect x="204" y="147" width="47.6" height="10" rx="5" fill="#D1D1D6"/>
+    <text x="426" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">321.6</text>
     <text x="478" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#86868B">1.00×</text>
   </g>
   <g transform="translate(550, 574)">
@@ -170,19 +170,19 @@
     <text x="20" y="88" class="text" font-size="12" font-weight="600" fill="#1D1D1F">PopJSON JSONValue.decode</text>
     <rect x="204" y="79" width="166" height="10" rx="5" fill="#F2F2F7"/>
     <rect x="204" y="79" width="166.0" height="10" rx="5" fill="url(#appleBlueDeep)"/>
-    <text x="426" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#1D1D1F">236.7</text>
-    <text x="478" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#0066CC">1.57×</text>
+    <text x="426" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#1D1D1F">236.8</text>
+    <text x="478" y="88" text-anchor="end" class="mono" font-size="11.5" font-weight="600" fill="#0066CC">1.56×</text>
     <text x="20" y="122" class="text" font-size="12" font-weight="400" fill="#6E6E73">YYJSONDocument → Tree</text>
     <rect x="204" y="113" width="166" height="10" rx="5" fill="#F2F2F7"/>
-    <rect x="204" y="113" width="135.6" height="10" rx="5" fill="#636366"/>
-    <text x="426" y="122" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">193.4</text>
-    <text x="478" y="122" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#6E6E73">1.28×</text>
+    <rect x="204" y="113" width="139.6" height="10" rx="5" fill="#636366"/>
+    <text x="426" y="122" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">199.2</text>
+    <text x="478" y="122" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#6E6E73">1.31×</text>
     <text x="20" y="156" class="text" font-size="12" font-weight="400" fill="#6E6E73">Foundation JSONSerialization</text>
     <rect x="204" y="147" width="166" height="10" rx="5" fill="#F2F2F7"/>
-    <rect x="204" y="147" width="105.8" height="10" rx="5" fill="#D1D1D6"/>
-    <text x="426" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">150.8</text>
+    <rect x="204" y="147" width="106.6" height="10" rx="5" fill="#D1D1D6"/>
+    <text x="426" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="400" fill="#6E6E73">152.0</text>
     <text x="478" y="156" text-anchor="end" class="mono" font-size="11.5" font-weight="500" fill="#86868B">1.00×</text>
   </g>
   <text x="32" y="802" class="text" font-size="11" fill="#86868B">Baseline: Foundation = 1.00× in every panel. Higher throughput is better. Every decoder &amp; encoder output verified equal.</text>
-  <text x="1048" y="802" text-anchor="end" class="text" font-size="11" font-weight="500" fill="#86868B">PopJSON</text>
+  <text x="1048" y="802" text-anchor="end" class="text" font-size="11" font-weight="500" fill="#86868B">PopJSON 1.1.9</text>
 </svg>
