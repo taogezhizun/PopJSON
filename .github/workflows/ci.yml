@@ -28,6 +28,7 @@ jobs:
       - name: Build release
         run: swift build -c release
       - name: Verify FoundationEssentials-only linkage
+        shell: bash
         run: |
           set -euo pipefail
           OBJS=()
