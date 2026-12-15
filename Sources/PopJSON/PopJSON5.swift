@@ -4,6 +4,8 @@ import Darwin
 import Glibc
 #elseif canImport(Musl)
 import Musl
+#elseif canImport(Android)
+import Android
 #endif
 
 /// Isolated single-pass JSON5 1.0.0 scanner that validates UTF-8 and builds a

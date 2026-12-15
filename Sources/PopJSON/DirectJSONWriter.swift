@@ -4,6 +4,8 @@ public import Darwin
 public import Glibc
 #elseif canImport(Musl)
 public import Musl
+#elseif canImport(Android)
+public import Android
 #endif
 #if canImport(FoundationEssentials)
 public import FoundationEssentials

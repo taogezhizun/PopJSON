@@ -4,6 +4,8 @@ import Darwin
 import Glibc
 #elseif canImport(Musl)
 import Musl
+#elseif canImport(Android)
+import Android
 #endif
 
 /// Shared low-level UTF-8, SWAR ASCII, RFC 8259 escape/number validation, and
