@@ -11,6 +11,10 @@ A **pure-Swift, zero-dependency**, high-performance UTF-8 JSON parser, writer, a
 
 PopJSON is designed from the ground up for Swift value types and Swift's ABI. **You do not need `JSONValue` or any PopJSON-specific types to get its speed**: drop `PopJSONDecoder` and `PopJSONEncoder` onto ordinary, unmodified `Codable` structs and standard Swift collections for **1.8×–6.8×** speedups over `Foundation` (and up to **16×** when opting into schemaless `JSONValue` or single-pass cursor APIs).
 
+[![Why is PopJSON so fast? Compare the PopJSON and swift-yyjson decoders step by step.](docs/architecture-preview.png)](https://tutu-studio.github.io/PopJSON/architecture.html?lang=en)
+
+**[▶ Play the interactive walkthrough](https://tutu-studio.github.io/PopJSON/architecture.html?lang=en) · [中文交互演示](https://tutu-studio.github.io/PopJSON/architecture.html)**
+
 ## Why PopJSON?
 
 - **Pure Swift, zero external dependencies**: No C libraries, no unsafe C-interop build/audit surface, zero transitive dependencies in consumers' `Package.resolved`.
@@ -197,6 +201,8 @@ Uses the exact same four public fixtures as [`swift-yyjson-benchmark`](https://g
 ---
 
 ## Architecture & Design Principles
+
+[Explore the decoder step by step](https://tutu-studio.github.io/PopJSON/architecture.html?lang=en) · [中文交互图解](https://tutu-studio.github.io/PopJSON/architecture.html) · [Download the HTML for offline use](https://github.com/tutu-studio/PopJSON/raw/refs/heads/main/docs/architecture.html)
 
 PopJSON's performance comes from combining modern byte-level and numerical algorithms with Swift ABI–aware engineering across four layers:
 

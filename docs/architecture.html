@@ -1,0 +1,537 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PopJSON 为什么这么快？</title>
+<style>
+:root{--ink:#191b21;--muted:#646773;--orange:#ff6227;--rust:#bf3a08;--blue:#4166ed;--line:#dddcd5;--paper:#f8f7f2;--mono:ui-monospace,"SFMono-Regular",Consolas,monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--paper);color:var(--ink);font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft Yahei",sans-serif}
+a{color:inherit;text-decoration:none}
+button,select,input{font:inherit;color:inherit;cursor:pointer}
+button,select{background:none;border:0;padding:0}
+button:hover,a:hover{color:var(--rust)}
+button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible{outline:3px solid var(--blue);outline-offset:4px}
+main,header,footer{width:min(1160px,92%);margin:auto}
+header,nav,.flex,.brand,.controls,.heading,.options,footer{display:flex;align-items:center}
+header,footer,.heading{justify-content:space-between}
+header{height:78px;border-bottom:1px solid var(--line)}
+.brand{font-size:24px;letter-spacing:-1.2px;font-weight:830;gap:10px}
+.brand svg{width:36px}
+nav{gap:32px;font-size:14px;font-weight:600}
+nav button{display:flex;align-items:center;gap:7px;border-left:1px solid #ccc;padding-left:25px}
+nav svg,.controls svg{width:20px;height:20px;display:block}
+nav a:last-child svg{width:23px;height:23px}
+.heading{min-height:194px;padding:36px 0 32px;position:relative}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(38px,5vw,68px);line-height:1.2;letter-spacing:-.055em;font-weight:850}
+h1 em{font-style:normal;color:var(--orange);position:relative;white-space:nowrap}
+h1 em:after{content:"";position:absolute;left:0;right:0;bottom:-.09em;height:.11em;background:var(--orange);clip-path:polygon(0 60%,48% 0,100% 30%,95% 60%,40% 65%,2% 100%)}
+.heading p{margin-top:18px;color:#53565d;font-size:17px}
+#runner{width:28%;max-height:140px;flex:none;margin-right:2%}
+.panel{border:2px solid var(--ink);background:#fff;border-radius:20px;box-shadow:0 4px var(--ink);overflow:hidden}
+.stage{background:radial-gradient(#dfdfdb .9px,transparent 1px) center/16px 16px,#fffefa;position:relative}
+#diagram{display:block;width:100%}
+svg text{fill:var(--ink);font-family:var(--mono)}
+svg .label{font-family:inherit;letter-spacing:-.4px;font-weight:750}
+svg .cn{font-family:inherit;font-weight:550}
+svg .route{fill:none;stroke-width:2.5;stroke-linejoin:round}
+.packet{stroke-width:5;stroke-dasharray:5 116;stroke-linecap:round;animation:flow 3.5s linear infinite}
+@keyframes flow{to{stroke-dashoffset:-242}}
+@keyframes bob{50%{transform:translateY(-4px)}}
+@keyframes blink{50%{opacity:.3}}
+.bob{animation:bob 2s ease-in-out infinite}
+.spark{animation:blink 2s steps(3) infinite}
+.paused .stage *{animation-play-state:paused}
+.token{cursor:pointer;transition:opacity .15s}
+.token.current rect:nth-of-type(3){fill:#ffdc56;stroke-width:3}
+.token.current text{font-weight:800}
+.token.current .dim{opacity:1}
+.token:focus-visible{outline:2px solid var(--blue)}
+.unread{opacity:.17}
+#diagram .reading{fill:#c93b00!important;font-weight:750}
+#diagram .selected rect:nth-of-type(3){stroke:#139455;stroke-width:3}
+@media(min-width:1000px) and (max-height:850px){
+header{height:65px}
+.heading{padding:18px 0;min-height:0}
+#runner{max-height:108px}
+.heading p{margin-top:10px}
+.controls{padding-block:15px}
+}
+#diagram .part{transition:opacity .45s}
+.dim{opacity:.25}
+.controls{gap:16px;padding:20px 26px;border-top:1.5px solid var(--ink);background:#fff}
+#play{font-size:15px;font-weight:700;background:var(--orange);border:1.7px solid var(--ink);border-radius:11px;box-shadow:0 2px var(--ink);height:45px;min-width:128px;justify-content:center;gap:8px;color:#141414}
+#play:hover{background:#ff804c}
+#play:active{transform:translateY(2px);box-shadow:none}
+.controls button:disabled{opacity:.3;cursor:default}
+.controls select{font:600 14px var(--mono);padding:7px 3px;border-radius:7px;background:#f2f2ee}
+.timeline{flex:1;position:relative;margin:0 12px}
+.timeline input{display:block;position:absolute;margin:0;width:100%;height:20px;top:0;z-index:2;opacity:0}
+.timeline:focus-within{outline:2px solid var(--blue)}
+.rail{height:4px;background:#e7e6e1;position:absolute;top:8px;width:100%;border-radius:2px}
+#fill{height:100%;background:var(--orange)}
+.marks{position:relative;height:44px}
+.marks button:nth-child(2){left:25%}
+.marks button:nth-child(3){left:50%}
+.marks button:nth-child(4){left:75%}
+.marks button:last-child{right:0}
+.marks button:not(:first-child,:last-child){transform:translateX(-50%)}
+.marks button{font-size:13px;color:var(--muted);font-weight:550;padding-top:23px;position:absolute}
+.marks button:before{content:"";position:absolute;top:5px;left:calc(50% - 5px);width:10px;height:10px;border-radius:50%;background:#c6c6bf}
+.marks button.active{color:var(--ink);font-weight:700}
+.marks button.active:before{background:var(--orange);box-shadow:0 0 0 4px #ffe1cf}
+.marks button:first-child:before{left:0}
+.marks button:last-child:before{left:auto;right:0}
+#explain{padding:17px 28px;gap:18px;border-top:1px solid var(--line);background:#faf9f5;font-size:15px;min-height:84px}
+#explain b,.index{font:700 14px var(--mono);color:var(--rust);white-space:nowrap}
+section{margin:82px 0;scroll-margin:25px}
+h2{font-size:34px;letter-spacing:-1px;line-height:1.3}
+.index{display:block;margin-bottom:9px;letter-spacing:1px}
+.options{gap:8px;flex-wrap:wrap;margin:24px 0 16px}
+.options button{font-weight:600;border:1px solid #d2d2cb;border-radius:30px;padding:8px 18px;font-size:14px;background:#fff}
+.options [aria-pressed=true]{background:var(--ink);border-color:var(--ink);color:#fff}
+.options button:hover{border-color:var(--ink)}
+.lab,.bench{padding:36px;display:grid;grid-template-columns:2fr 3fr;gap:38px;align-items:center}
+h3{font-size:23px;line-height:1.4;letter-spacing:-.4px}
+section p{margin:12px 0;color:#53565d}
+small,footer{font-size:13px;color:var(--muted)}
+#experiment{background:#f8f8f5;border-radius:14px;padding:24px;min-width:0}
+.cells{display:flex;gap:4px;margin:25px 0 15px}
+.cell{flex:1;text-align:center;border:1px solid #cfcec9;background:#fff;border-radius:6px;padding:12px 0;min-width:0;font:600 14px var(--mono);transition:.3s}
+.cell small{display:block;font:11px var(--mono);margin-bottom:5px}
+.hit{background:#ffb48f;border-color:var(--ink);box-shadow:0 3px var(--ink);transform:translateY(-5px)}
+.pass{background:#dce5ff;border-color:var(--blue)}
+#result{min-height:3.2em;font-size:15px}
+.lab .options{margin:0}
+.lab .options button{font:600 14px var(--mono);padding:6px 14px}
+#chart{min-width:0}
+.bar{display:flex;align-items:center;justify-content:space-between;font:600 14px var(--mono)}
+.track{background:#f3f3ef;border-radius:4px;height:20px;margin:6px 0 20px}
+.track div{height:100%;border-radius:4px;transition:width .5s}
+.track:last-child{margin-bottom:0}
+#ratio{font-size:48px;font-weight:800;letter-spacing:-2px;line-height:1.2}
+#benchmark>small{display:block;margin:18px 0}
+footer{border-top:1px solid var(--line);padding:26px 0;gap:15px;flex-wrap:wrap}
+footer a,section a{text-decoration:underline;text-underline-offset:4px}
+@media(max-width:900px){
+.lab,.bench{grid-template-columns:1fr;gap:20px;padding:26px}
+nav{gap:17px}
+.controls{gap:12px;padding:18px}
+.heading p{font-size:15px}
+}
+@media(max-width:700px){
+nav a:not(:last-child){display:none}
+nav button{border:0;padding:0}
+header{height:62px}
+.brand{font-size:21px}
+.brand svg{width:31px}
+.heading{min-height:0;padding:28px 0 22px}
+.heading p{font-size:14px;max-width:90%;margin-top:12px}
+h1{font-size:clamp(21px,6.6vw,42px)}
+:lang(en) h1{font-size:6.1vw}
+:lang(en) .marks button{font-size:10px}
+.bar{flex-wrap:wrap;gap:3px}
+#runner{position:absolute;width:21%;right:0;margin:0;top:19px}
+.heading p{width:84%}
+.controls{flex-wrap:wrap;justify-content:space-between;padding:14px 18px;gap:12px}
+.timeline{flex-basis:100%;margin:0;order:-1}
+.marks button{font-size:12px}
+#play{min-width:112px;height:39px;font-size:14px}
+#explain{padding:15px;gap:10px;align-items:baseline;font-size:14px;min-height:110px}
+#explain b{font-size:11px}
+section{margin:60px 0}
+h2{font-size:27px}
+.lab,.bench{padding:20px}
+#experiment{padding:13px;margin:0 -10px}
+.options button,.lab .options button{padding:7px 11px;font-size:13px}
+.cell{font-size:10px;padding:8px 0;border-radius:4px}
+.cell small{font-size:clamp(7px,1.9vw,9px)}
+.cell{font-size:clamp(8px,2.3vw,11px)}
+#result{overflow-wrap:anywhere}
+.cells{gap:2px}
+.bar{font-size:12px}
+}
+@media(prefers-reduced-motion:reduce){*{animation:none!important;transition:none!important}}
+</style>
+<header>
+<a class="brand" href="#top">
+<svg viewBox="0 0 38 38" aria-hidden="true"><rect x="1" y="1" width="36" height="36" rx="10" fill="#ff6327" stroke="#191b21" stroke-width="2"/><path d="M14 9q-4 0-4 4v2q0 4-4 4 4 0 4 4v2q0 4 4 4M24 9q4 0 4 4v2q0 4 4 4-4 0-4 4v2q0 4-4 4" fill="none" stroke="#191b21" stroke-width="2.6"/><path d="M16 16v6m6-6v6" stroke="black" stroke-width="3"/></svg>PopJSON</a>
+<nav>
+<a href="#decode" data-en="Decoding">解码对比</a><a href="#lab" data-en="Playground">原理实验室</a><a href="#benchmark" data-en="Benchmarks">性能实测</a>
+<button id="lang"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4" ry="10"/><path d="M2 12h20"/></svg><span data-en="中文">EN</span></button>
+<a href="https://github.com/tutu-studio/PopJSON" aria-label="GitHub"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 .6a11.7 11.7 0 0 0-3.7 22.8c.6.1.8-.2.8-.5v-2.2c-3.3.7-4-1.4-4-1.4-.5-1.4-1.3-1.7-1.3-1.7-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.7 1.3 3.4 1 .1-.8.4-1.3.7-1.5-2.6-.3-5.4-1.3-5.4-5.8 0-1.3.5-2.4 1.3-3.2-.2-.3-.6-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.7 11.7 0 0 1 6 0C17.4 5 18.4 5.4 18.4 5.4c.7 1.7.3 2.9.1 3.2.8.8 1.3 1.9 1.3 3.2 0 4.5-2.8 5.5-5.4 5.8.4.4.8 1.1.8 2.2v3.1c0 .3.2.6.8.5A11.7 11.7 0 0 0 12 .6"/></svg></a>
+</nav></header>
+<main id="top">
+<div class="heading"><div>
+<h1>PopJSON 为什么这么<em>快</em>？</h1>
+<p data-en="Same JSON, same Swift model. Follow the bytes through two decoders.">同一份 JSON，同一个 Swift 模型。跟着数据走一遍，看看两条路差在哪。</p></div>
+<svg id="runner" viewBox="0 0 302 134" aria-hidden="true">
+<g stroke="#191b21" stroke-width="3" stroke-linecap="round" fill="none">
+<path d="M8 75h92m-74 14h34m12 0h16M49 60h40M109 35h30M85 35h10M241 110h30M50 119h164"/>
+<path stroke="#ff6327" stroke-width="5" d="M24 49h82M2 98h41m229-43h20m-10-10v20M130 10v13m-6-6h12"/>
+<path d="M57 15l3 10 10 3-10 3-3 10-3-10-10-3 10-3zM254 13l2 7 7 2-7 2-2 7-2-7-7-2 7-2z" fill="#ffc933"/>
+<g class="bob" stroke-linejoin="round">
+<path stroke-width="9" d="M164 83q-22 29-46 14M186 82l29 25 12-15"/>
+<path fill="white" d="M122 95q-12-2-19-10l-12 23q-3 11 9 6l17-10zM215 108l11-20q20-6 12 6l-13 21z"/>
+<path d="M97 114l13-22m112 21 14-23"/>
+<path stroke-width="8" d="M203 67q24 20 38-11M145 58q-30-17-44 9"/>
+<path fill="#fff" d="M229 60q-2-11 5-13-2-13 8-8 6-7 10 1 9 0 4 12l-12 14zM114 65q2 14-6 12-2 8-9 4-6 4-9-3-9-3 2-18z"/>
+<g transform="skewX(-12) translate(16 0)">
+<rect x="129" y="26" width="89" height="65" rx="18" fill="#ff692b"/>
+<path d="M140 75q0 7 10 7h56" stroke="#d4430a" stroke-width="5"/>
+<path d="M145 38h22" stroke="#ffb68e" stroke-width="5"/>
+<path d="M174 48v13m26-13v13" stroke-width="7"/>
+<path d="M180 67q7 9 13 0"/>
+<path d="M129 46q-20 1-37-8l8 14 25 2-22 5 20 7 7-9" fill="#ffc933"/>
+</g></g></g></svg></div>
+<div class="panel" id="decode">
+<div class="stage"><svg id="diagram" role="group"></svg></div>
+<div class="controls">
+<button class="flex" id="play"></button>
+<button id="prev"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M5 4h2v16H5zm14 1L9 12l10 7z"/></svg></button>
+<button id="next"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M17 4h2v16h-2zM5 5l10 7-10 7z"/></svg></button>
+<div class="timeline"><div class="rail"><div id="fill"></div></div><div class="marks"></div><input id="seek" type="range" min="0" max="1000" value="0"></div>
+<select id="speed"><option>0.5×</option><option selected>1×</option><option>1.5×</option><option>2×</option></select>
+</div>
+<div class="flex" id="explain"><b></b><div aria-live="polite"></div></div>
+</div>
+<section id="lab"><span class="index">01 / PLAYGROUND</span>
+<h2 data-en="Try the optimizations">动手试试，快在哪一步？</h2>
+<div class="options" id="labs"></div>
+<div class="panel lab"><div><h3></h3><p></p><small></small></div>
+<div id="experiment"><div class="options" id="choices"></div><div class="cells"></div><div id="result" aria-live="polite"></div></div>
+</div></section>
+<section id="benchmark"><span class="index">02 / BENCHMARKS</span>
+<h2 data-en="Which decoder wins? It depends on the job.">换个任务，谁更快？</h2>
+<div class="options" id="cases"></div>
+<div class="panel bench"><div aria-live="polite"><div id="ratio"></div><h3></h3><p></p><small></small></div><div id="chart"></div></div>
+<small data-en="Median times in ms, shorter is better. Apple Silicon · macOS · Swift 6.4.4 · Release · PopJSON 1.5.0 · swift-yyjson 0.6.1. Recorded results from the README, not a browser benchmark.">耗时中位数，单位 ms，越短越快。Apple Silicon · macOS · Swift 6.4.4 · Release · PopJSON 1.5.0 · swift-yyjson 0.6.1。数据来自 README，页面不运行 Swift 测速。</small>
+</section>
+</main>
+<footer><b>PopJSON</b><a href="https://github.com/tutu-studio/PopJSON#benchmarks" data-en="Full benchmarks ↗">完整基准测试 ↗</a><a href="https://github.com/tutu-studio/PopJSON/blob/main/Sources/PopJSON/JSONTapeCore.swift">JSONTapeCore.swift ↗</a><a href="https://github.com/mattt/swift-yyjson/blob/0.6.1/Sources/YYJSON/Decoder.swift">swift-yyjson ↗</a></footer>
+<script>
+const $ = selector => document.querySelector(selector);
+let english = location.hash === '#en' || new URLSearchParams(location.search).get('lang') === 'en';
+const t = (zh,en) => english ? en : zh;
+const compact = matchMedia('(max-width:700px)');
+const tokens = ['{}','id','7','tags','[]','1','2','3','ok','true'];
+const ink='#191b21', orange='#ff6327', blue='#4166ed';
+let inspecting=false, phase=0, progress=0, playing=false, frame, lastTime;
+const label=(x,y,content,size=16,attrs='')=>
+  `<text x="${x}" y="${y}" text-anchor="middle" font-size="${size}" ${attrs}>${content}</text>`;
+const part=(phases,content)=>`<g class="part ${phase && !phases.includes(phase)?'dim':''}">${content}</g>`;
+function route(d,color,live=true){
+  return `<path class="route" stroke="${color}" d="${d}"/>`+
+    (live?`<path class="route packet" style="stroke-width:5" stroke="${color}" d="${d}"/>`:'');
+}
+function block(x,y,w,h,txt,face,side,sz=17,depth=6){
+  return `<g transform="translate(${x-w/2} ${y-h/2})">
+  <g stroke="${ink}" stroke-width="1.8">
+    <rect y="${depth+4}" width="${w}" height="${h}" rx="7" opacity=".09"/>
+    <rect width="${w}" height="${h+depth}" rx="7" fill="${side}"/>
+    <rect width="${w}" height="${h}" rx="7" fill="${face}"/>
+  </g>${label(w/2,h/2+sz*.34,txt,sz,'font-weight="700"')}</g>`;
+}
+function lane(y,color,name,title){
+  return `<g transform="translate(290 ${y})">
+    <circle cx="7" cy="-6" r="6.5" fill="${color}" stroke="${ink}" stroke-width="1.5"/>
+    <text x="25" font-size="22" class="label">${name}</text>
+    <text x="540" text-anchor="end" class="cn" style="fill:#53565d" font-size="16">${title}</text>
+  </g>`;
+}
+function tape(){
+  return lane(46,orange,'PopJSON',phase===3?'':t('扁平索引 · 每格 12 字节','Flat tape · 12 bytes per entry'))+
+    tokens.map((v,i)=>{
+      const key=[1,3,8].includes(i), container=i===0||i===4;
+      const x=317+54*i, focus=phase===3&&[4,8,9].includes(i);
+      return `<g class="token" data-token="${i}" role="button" tabindex="0" aria-label="${i} · ${v}" transform="translate(0 ${focus?-7:0})">`+
+        part([1,2,4,...([4,8,9].includes(i)?[3]:[])],
+          block(x,104,49,43,v,container?'#ff8046':key?'#ffbd91':'#fff4df','#ff844c',v.length>3?16:18,9)+
+          label(x,156,i,13,'style="fill:#746759"'))+'</g>';
+    }).join('')+
+    (phase===3?`<path d="M533 67q108-56 216 0l-9-14m9 14-16 1" stroke="${ink}" stroke-width="2" fill="none"/>
+      <circle id="hop" r="6" fill="${orange}" stroke="${ink}" stroke-width="2"/>
+      ${label(640,66,'endIndex = 8',15)}`:'');
+}
+function tree(){
+  const links=['M369 297H390Q401 297 401 286V256Q401 245 412 245H431','M369 297H425','M369 297H390Q401 297 401 308V338Q401 349 412 349H431',
+    'M486 245H540','M493 297H540','M486 349H529',
+    'M589 297H609Q620 297 620 286V266Q620 255 631 255H658','M589 297H658','M589 297H609Q620 297 620 308V328Q620 339 631 339H658'];
+  return lane(206,blue,'swift-yyjson',t('C 对象树 · 按字段转成 Swift 值','C DOM · Swift reads field by field'))+
+    links.map(d=>route(d,blue,false)).join('')+
+    [[342,297,54,'{}'],[459,245,54,'id'],[459,297,68,'tags'],[459,349,54,'ok'],[565,245,48,'7'],[565,297,48,'[]'],[565,349,72,'true'],[681,255,46,'1'],[681,297,46,'2'],[681,339,46,'3']].map(([x,y,w,v],i)=>
+      `<g class="token" data-token="${[0,1,3,8,2,4,9,5,6,7][i]}">`+
+      part([1,2,4,...([0,3,6].includes(i)?[3]:[])],block(x,y,w,30,v,i===0||i===5?'#88a5ff':i<4?'#b4c8ff':'#eef2ff','#648aff',17,5))+'</g>').join('')+
+    part([3,4],`<path d="M601 349H615Q625 349 625 359V361Q625 371 635 371H726Q740 371 740 335V311Q740 297 753 297H770" class="route" stroke="${blue}" stroke-dasharray="5 4"/>`+
+      block(798,297,76,39,'C→Swift','#fafaff','#829dff',15));
+}
+function card(x,output){
+  const title = output?'Swift':'JSON';
+  const lines = output?['struct Item {','  let id: Int','  let ok: Bool','}']:['{','  "id": 7,','  "tags": [1,2,3],','  "ok": true','}'];
+  return `<g transform="translate(${x} 95)">
+    <rect x="5" y="6" width="191" height="191" rx="15" fill="${ink}"/>
+    <rect width="191" height="191" rx="15" fill="#fff" stroke="${ink}" stroke-width="2"/>
+    <path d="M0 48V15Q0 0 15 0H176Q191 0 191 15V48Z" fill="#f3f2eb" stroke="${ink}" stroke-width="2"/>
+    <text x="16" y="31" class="label" font-size="19">${title} ${output?t('模型','model'):t('输入','input')}</text>
+    ${label(162,31,output?'&lt;/&gt;':'{ }',17,'font-weight="700"')}
+    ${lines.map((s,i)=>`<text x="12" y="${76+i*(output&&phase!==4?29:23)}" data-line="${output?"out":"in"}${i}" xml:space="preserve" style="white-space:pre;fill:${i===2&&!output&&phase===3?'#aaa':(i===3&&!output||i===2&&output)&&phase===3?'#da4200':ink}" font-size="${output?17:15}" font-weight="550">${s}</text>`).join('')}
+    ${phase===4&&output?block(95,167,160,26,'id: 7  ok: true','#bcf4c9','#70be85',15,3):''}
+  </g>`;
+}
+function draw(){
+  const svg=$('#diagram'), mobile=compact.matches;
+  svg.setAttribute('viewBox',mobile?'0 0 606 560':'0 0 1120 394');
+  svg.setAttribute('aria-label',t('输入包含 id、tags 和 ok。PopJSON 记录一排索引，swift-yyjson 建立 C 对象树。两者都只取 id 和 ok。','JSON with id, tags and ok becomes a flat tape or a C tree. Both decoders read id and ok.'));
+  const paths = mobile ? '' :
+    ['M222 187H239Q252 187 252 174V121Q252 108 265 108H290','M222 203H239Q252 203 252 216V284Q252 297 265 297H315',
+     'M828 108H856Q869 108 869 121V174Q869 187 882 187H900','M837 297H856Q869 297 869 284V216Q869 203 882 203H900']
+    .map((d,i)=>part(i<2?[1,2]:[3,4],route(d,i%2?blue:orange))).join('');
+  const lanes=tape()+tree()+`<path d="M290 173H830" stroke="#cac9c1" stroke-dasharray="5 5"/>`;
+  svg.innerHTML=mobile?
+    block(303,45,554,58,'{"id":7, "tags":[1,2,3], "ok":true}','#fff','#deddd8',23)+
+    `<g transform="translate(-257 90)">${lanes}</g>`+
+    block(303,508,554,58,phase===4?'Item(id: 7, ok: true)':'Swift → Item(id: Int, ok: Bool)',phase===4?'#bcf4c9':'#fff','#deddd8',23):
+    paths+part([1,3],card(30,false))+lanes+part([3,4],card(899,true));
+  highlight();
+}
+// Drive the illustration from the playhead so rewinding and stepping agree.
+function highlight(inspected){
+  const fraction=progress*4-phase;
+  const index=inspected??(phase===1?Math.floor(fraction*10):
+    phase===2?[0,4,8][Math.floor(fraction*3)]:
+    phase===3?(fraction<.6?4:fraction<.8?8:9):-1);
+  const hop=$('#hop');
+  if(hop){
+    const u=Math.min(1,fraction/.6);
+    hop.setAttribute('cx',533+216*u);
+    hop.setAttribute('cy',67-112*u*(1-u));
+  }
+  document.querySelectorAll('.token').forEach(el=>{
+    const i=Number(el.dataset.token);
+    el.classList.toggle('current',i===index);
+    el.classList.toggle('unread',phase===1&&i>index&&inspected==null);
+    el.classList.toggle('selected',phase===4&&[1,2,8,9].includes(i));
+  });
+  const line=index<0?-1:index===0?0:index<3?1:index<8?2:3;
+  document.querySelectorAll('[data-line]').forEach(el=>{
+    el.classList.toggle('reading',el.dataset.line==='in'+line);
+  });
+}
+function inspect(event){
+  const node=event.target.closest('.token');
+  if(!node)return;
+  pause();
+  const i=Number(node.dataset.token), value=tokens[i];
+  const info=i===0?t('根对象有三个字段。橙色格子记下字段数和结束位置，蓝色节点连向三个键。','The root has three fields. The tape stores the count and end index. The tree connects to the three keys.'):
+    i===4?t('这是 tags 数组的开头。它有 3 个元素，结束位置是 8，所以可以直接跳到 ok。','The tags array has three elements. Its end index is 8, so a lookup can jump to ok.'):
+    [1,3,8].includes(i)?t(`键名 ${value}。橙色格子记下它在原文中的位置、长度和首尾字节，下一格就是对应的值。`,`The key ${value} is indexed by position, length and first and last bytes. The next entry holds its value.`):
+    i===9?t('布尔值 true 可以直接用类型标记表示。两边都能轻松得到 Swift 的 Bool 值。','The type tag itself represents true. Both decoders can read it as a Swift Bool.'):
+    t(`数字 ${value}。橙色格子展示的是原文片段，实际只记录位置、长度和数字类型。蓝色节点里已经有数值。`,`Number ${value}. The tape shows the source text here, but stores the position, length and numeric flags. The blue node already holds the parsed number.`);
+  inspecting=true;
+  highlight(i);
+  $('#explain b').textContent='#'+i;
+  $('#explain div').textContent=info;
+}
+$('#diagram').onclick=inspect;
+$('#diagram').onkeydown=e=>{
+  if(e.key==='Enter'||e.key===' '){e.preventDefault();inspect(e)}
+};
+const chapters=[
+  ['全景','Overview','只需要编号 id 和状态 ok，中间的 tags 数组怎么办？点击任一格看它存了什么，或播放演示。动画速度仅用于讲解。','We only need id and ok. What happens to tags? Select a tile to inspect it or play the walkthrough. Animation speed is illustrative.'],
+  ['读入','Read','两边都要读完整份输入，包括 tags。PopJSON 扫描原始字节，记下数字的位置。yyjson 的 .fast 模式在解析时就把数字转成数值。','Both read the entire input, including tags. PopJSON records where each number starts and ends. In .fast mode, yyjson converts numbers as it parses.'],
+  ['看结构','Layout','刚才边读边建的两种结构，现在都准备好了。橙色是像目录一样的索引（Tape），每格 12 字节。蓝色是对象树（DOM），节点紧凑地放在一片内存里，建树很快。','Both structures were built during the scan. The orange tape is a table of contents. Each entry takes 12 bytes. The blue tree is a DOM. yyjson packs nodes into a shared memory region, so building it is fast.'],
+  ['找字段','Lookup','找 ok 时，格子 4 已经写着「下一项在 8」，一步就能跨过三个数字。蓝色路线也能跳过子树，Swift 从 C 节点取值。橙色路线直接从原文读出需要的数字。','To find ok, entry 4 points straight to 8. The blue decoder can skip subtrees too, then Swift reads the C values. PopJSON converts only the numbers the model needs from the original bytes.'],
+  ['生成模型','Result','两边都得到 id = 7、ok = true。PopJSON 把索引和取值都留在 Swift 里，省去从 C 节点转成 Swift 值的步骤。是否更快，还要看任务。下方可切换实测数据。','Both return id = 7 and ok = true. PopJSON stays in Swift, avoiding conversion from C nodes. The benefit depends on the workload. Try the benchmarks below.']
+];
+function playButton(){
+  const name=playing?t('暂停','Pause'):progress===1?t('重新播放','Replay'):progress?t('继续播放','Resume'):t('播放演示','Play');
+  $('#play').innerHTML=`<svg viewBox="0 0 24 24"><path d="${playing?'M5 4h5v16H5zM14 4h5v16h-5z':'M5 3l16 9-16 9z'}"/></svg>${name}`;
+}
+function renderPhase(){
+  inspecting=false;
+  draw();
+  $('#explain b').textContent=phase?'0'+phase+' / 04':t('图解','GUIDE');
+  $('#explain div').textContent=chapters[phase][english?3:2];
+  document.querySelectorAll('.marks button').forEach((btn,i)=>btn.classList.toggle('active',i===phase));
+  $('#seek').setAttribute('aria-valuetext',chapters[phase][english?1:0]);
+  playButton();
+}
+function seek(value){
+  progress=Math.max(0,Math.min(1,value));
+  $('#fill').style.width=progress*100+'%';
+  $('#seek').value=progress*1000;
+  const next=Math.floor(progress*4);
+  $('#prev').disabled=!next;
+  $('#next').disabled=next===4;
+  if(phase!==next){phase=next;renderPhase()}
+  else {
+    highlight();
+    if(!playing)playButton();
+  }
+}
+function pause(){
+  playing=false;
+  cancelAnimationFrame(frame);
+  document.body.classList.add('paused');
+  playButton();
+}
+function tick(time){
+  seek(progress+(time-lastTime)*parseFloat($('#speed').value)/24000);
+  lastTime=time;
+  if(progress===1)pause();
+  else frame=requestAnimationFrame(tick);
+}
+$('#play').onclick=()=>{
+  if(playing)return pause();
+  if(inspecting)renderPhase();
+  if(!progress||progress===1)seek(.25);
+  playing=true;
+  document.body.classList.remove('paused');
+  lastTime=performance.now();
+  playButton();
+  frame=requestAnimationFrame(tick);
+};
+function jump(value){
+  pause();
+  if(inspecting)renderPhase();
+  seek(value);
+}
+$('#seek').oninput=e=>jump(e.target.value/1000);
+$('#seek').onkeydown=e=>{
+  if(['ArrowRight','ArrowUp','ArrowLeft','ArrowDown'].includes(e.key)){
+    e.preventDefault();
+    jump((phase+(['ArrowRight','ArrowUp'].includes(e.key)?1:-1))/4);
+  }
+};
+$('#next').onclick=()=>jump((phase+1)/4);
+$('#prev').onclick=()=>jump((phase-1)/4);
+compact.addEventListener('change',renderPhase);
+document.addEventListener('visibilitychange',()=>{if(document.hidden&&playing)pause()});
+
+// Each experiment uses the same small input or an explicitly varied example.
+const bit=key=>(key.length*7 ^ key.charCodeAt(0) ^ (key.charCodeAt(key.length-1)<<2)) & 15;
+const mask=['id','tags','ok'].reduce((m,key)=>m|(1<<bit(key)),0);
+const labs=[
+  {
+    name:['跳过数组','Skip an array'],choices:['3','100','10,000'],
+    title:['数组再长，也只跳一次','One jump, any array length'],
+    text:['试着改变 tags 里的数字个数。扫描时，PopJSON 会在数组开头记下它后面那一格的位置。之后找 ok，直接跳过去就行。','Change the length of tags. During scanning, PopJSON records the position just past the array. Later, a lookup for ok can jump straight there.'],
+    note:['初次扫描仍需读完输入。O(1) 指的是建好索引后跨过一个容器的成本。','The initial scan still reads every byte. Only skipping an indexed container takes constant time.'],
+    run(i){
+      const n=[3,100,10000][i];
+      return [tokens.map((v,j)=>[j===6&&i?'…':j===7?n:v,j===6&&i?'…':j>6?j+n-3:j,j===4||j===8?'hit':'']),
+        t(`从第 4 格跳到第 ${n+5} 格。查找时，跳过了 ${n} 个数字，操作次数仍是 1。`,`Entry 4 points to ${n+5}. One jump skips all ${n} numbers during lookup.`)];
+    }
+  },{
+    name:['排除缺失字段','Missing keys'],choices:['name','id','price'],
+    title:['用 16 盏灯排除不存在的字段','Sixteen lights for missing keys'],
+    text:['每个键按长度、首尾字节算出一个灯号。看结构时，把对应的灯点亮。查找时，灯灭就代表一定没有，灯亮还要核对原文。','Each key lights one bit based on its length and first and last bytes. If the light is off, the key is absent. If it’s on, we still check the bytes.'],
+    note:['这里按源码计算 16 位 Bloom 过滤器。遇到带转义的键，所有灯都会亮，以免误判。','This uses the decoder’s 16-bit Bloom filter for ASCII keys. Escaped keys set every bit to avoid false negatives.'],
+    run(i){
+      const k=this.choices[i],p=bit(k);
+      return [Array.from({length:16},(_,j)=>[mask>>j&1,j,j===p?'hit':mask>>j&1?'pass':'']),
+        [t('name 对应 6 号灯，灯灭。直接返回 nil，不用逐个查找。','Bit 6 is off for name. Return nil immediately, with no key comparisons.'),
+        t('id 对应 7 号灯，灯亮。核对键名后，找到值 7。','Bit 7 is on for id. The key matches, so we read 7.'),
+        t('price 和 id 都对应 7 号灯。虽然灯亮，核对后才知道没有 price。','price shares bit 7 with id. The light is on, but a key comparison rules out price.')][i]];
+    }
+  },{
+    name:['扫描字符串','Scan strings'],choices:['ASCII','\\n','中文'],
+    title:['一次检查 8 个字节','Check eight bytes at once'],
+    text:['扫描字符串时，PopJSON 把 8 个字节当成一个 64 位整数，用位运算一起检查。换一组输入，看看哪里需要单独处理。','PopJSON treats eight bytes as one 64-bit integer and checks them together using bit operations. Change the input to find the first special byte.'],
+    note:['这叫 SWAR。一个汉字可以占多个 UTF-8 字节，蓝色表示可以直接越过的普通字符。','This technique is called SWAR. Blue marks plain bytes. A single character may span several UTF-8 bytes.'],
+    run(i){
+      const s=['PopJSON!','Pop\\nABC','Hi中文'][i],bytes=Array.from(new TextEncoder().encode(s));
+      const stop=bytes.findIndex(b=>b<32||b===34||b===92||b>=128);
+      return [bytes.map((b,j)=>[b>=128?b.toString(16).toUpperCase():String.fromCharCode(b),j,j===stop?'hit':stop===-1||j<stop?'pass':'']),
+        [t('全部通过，一次前进 8 字节。','All clear. Advance eight bytes.'),
+        t('第 3 号字节是反斜杠，停下来处理换行转义。','Byte 3 is a backslash. Handle the newline escape.'),
+        t('第 2 号字节开始是「中文」，切换到 UTF-8 验证。这里每个汉字占 3 字节。','At byte 2, switch to UTF-8 validation. Each character in 中文 needs three bytes.')][i]];
+    }
+  },{
+    name:['数字精度','Number precision'],choices:['42.0','9007199254740993.0','90071992547409930e-1'],
+    title:['整数可以绕过浮点数','Keep integers exact'],
+    text:['当 Swift 要一个 Int64，PopJSON 可以直接按十进制原文计算。试试后两个大数，如果先转成 Double，末位会发生什么？','When Swift asks for Int64, PopJSON can read decimal digits directly. Try the larger numbers to see what happens if the value goes through Double first.'],
+    note:['此处用浏览器的 64 位浮点数模拟舍入。解码 Double 时，PopJSON 另有 Eisel–Lemire 快速路径和精确回退。','Browser binary64 arithmetic illustrates rounding. For Double, PopJSON uses Eisel–Lemire with an exact fallback.'],
+    run(i){
+      const original=this.choices[i],rounded=BigInt(Number(original)).toString(),exact=i?'9007199254740993':'42';
+      return [[],t(`直接读整数 → ${exact}。先转 Double → ${rounded}。`,`Direct integer → ${exact}. Via Double → ${rounded}. `)+
+        (i?t('超出连续精确表示的范围后，这里少了 1。','Here the rounded result is off by one.') : t('小整数，两种路径得到相同结果。','Both paths agree for this small integer.'))];
+    }
+  }
+];
+let lab=0,choice=0,work=0;
+function options(selector,items,current,select){
+  $(selector).replaceChildren(...items.map((text,i)=>{
+    const btn=document.createElement('button');
+    btn.textContent=text;
+    btn.setAttribute('aria-pressed',i===current);
+    btn.onclick=()=>{select(i);$(selector).children[i].focus({preventScroll:true})};
+    return btn;
+  }));
+}
+function experiment(){
+  options('#labs',labs.map(l=>t(...l.name)),lab,i=>{lab=i;choice=0;experiment()});
+  const item=labs[lab];
+  $('.lab h3').textContent=t(...item.title);
+  $('.lab p').textContent=t(...item.text);
+  $('.lab small').textContent=t(...item.note);
+  options('#choices',item.choices,choice,i=>{choice=i;experiment()});
+  const [cells,result]=item.run(choice);
+  $('.cells').innerHTML=cells.map(([v,j,c])=>`<div class="cell ${c}"><small>${j}</small>${v}</div>`).join('');
+  $('#result').textContent=result;
+}
+// README tables, median milliseconds in PopJSON / swift-yyjson / Foundation order.
+const cases=[
+  [['一万行商品','10k products'],[5.51,7.77,16.80],'NeutralProductRow · 1.08 MiB',
+    ['每行都有字符串、整数和浮点数。重复一万次，少做的字段转换就累积成了可见的差距。','Each row mixes text, integers and floating-point values. Small savings in field conversion can add up over 10,000 rows.']],
+  [['乱序字段','Shuffled keys'],[5.44,7.75,16.45],'NeutralProductRow · 1.08 MiB',
+    ['同一批商品，把键按字母重排。两组 PopJSON 耗时很接近，说明这组结果不依赖字段按模型顺序出现。','The same product keys are now sorted alphabetically. PopJSON’s similar times suggest little sensitivity to field order in this test.']],
+  [['地图坐标','Coordinates'],[6.53,56,35.48],'canada.json · 2.15 MiB',
+    ['地图里有密集的浮点坐标。PopJSON 对数字数组有专门的读取路径。这个倍数只代表这份数据的完整模型解码。','This map contains dense floating-point coordinates. PopJSON specializes numeric array decoding. The ratio applies to full model decoding of this fixture.']],
+  [['嵌套推文','Tweets'],[.59,.54,1.90],'twitter.json · 0.60 MiB',
+    ['这份嵌套文本里，swift-yyjson 领先 0.05 ms。换成另一种数据形状，即使都在解码完整模型，排名也会变。','swift-yyjson leads by 0.05 ms on this nested text. Even for full model decoding, changing the data can change the winner.']],
+  [['只查少数字段','Sparse reads'],[.78,.45,5.64],'citm_catalog.json · 1.65 MiB',
+    ['只查演出和票价时，建好树就可以直接取少数值。这里比的是解析加查询，无需把整份文档转成 Swift 模型。','To inspect performances and prices, a fast C tree and a few lookups suffice. This measures parsing plus access without building a full Swift model.']],
+  [['写出一万行','Encode 10k rows'],[3.44,5.99,17.63],'NeutralProductRow · 1.08 MiB',
+    ['反过来把模型写成 JSON。PopJSON 把键、分隔符和值直接写进字节缓冲区，浮点数由 Ryu 算法输出。','Going in reverse, PopJSON writes keys, separators and values into a byte buffer. Ryu formats floating-point values directly into it.']]
+];
+const colors=[orange,blue,'#858996'];
+function benchmark(){
+  options('#cases',cases.map(c=>t(...c[0])),work,i=>{work=i;benchmark()});
+  const [,times,file,why]=cases[work],winner=times[0]<times[1]?0:1;
+  const names=work===4?['PopJSONDocument','YYJSONDocument','Foundation.JSONSerialization']:
+    work===5?['PopJSONEncoder','YYJSONEncoder','Foundation.JSONEncoder']:
+    ['PopJSONDecoder','YYJSONDecoder(.fast)','Foundation.JSONDecoder'];
+  $('#ratio').style.color=colors[winner];
+  $('#ratio').textContent=(times[1-winner]/times[winner]).toFixed(2)+'×';
+  const first=winner?'swift-yyjson':'PopJSON',other=winner?'PopJSON':'swift-yyjson';
+  $('.bench h3').textContent=t(`${first} 相对 ${other} 的速度`,`${first} compared with ${other}`);
+  $('.bench p').textContent=t(...why);
+  $('.bench small').textContent=file+' · '+(work===4?'Parse + access':work===5?'Codable encode':'Codable decode');
+  $('#chart').innerHTML=times.map((ms,i)=>`<div class="bar"><span>${names[i]}</span><b>${ms.toFixed(2)} ms</b></div><div class="track"><div style="background:${colors[i]};width:${100*ms/Math.max(...times)}%"></div></div>`).join('');
+}
+function translate(){
+  document.documentElement.lang=english?'en':'zh-CN';
+  $('h1').innerHTML=t('PopJSON 为什么这么<em>快</em>？','Why is PopJSON so <em>fast</em>?');
+  document.title=$('h1').textContent;
+  document.querySelectorAll('[data-en]').forEach(el=>{
+    el.dataset.zh??=el.textContent;
+    el.textContent=t(el.dataset.zh,el.dataset.en);
+  });
+  for(const [id,zh,en] of [['prev','上一步','Previous step'],['next','下一步','Next step'],['speed','演示速度','Playback speed'],['seek','解码步骤','Decoding step']]){
+    const el=$('#'+id);
+    el.setAttribute('aria-label',t(zh,en));
+    el.title=t(zh,en);
+  }
+  $('.marks').innerHTML=chapters.map(c=>`<button>${c[english?1:0]}</button>`).join('');
+  document.querySelectorAll('.marks button').forEach((btn,i)=>btn.onclick=()=>jump(i/4));
+  renderPhase();
+  experiment();
+  benchmark();
+}
+$('#lang').onclick=()=>{english=!english;translate()};
+seek(0);
+translate();
+</script>
+</html>
