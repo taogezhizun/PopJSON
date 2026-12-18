@@ -236,33 +236,33 @@ internal enum PopJSONKeyTransform {
     /// Pure-Swift Unicode word titlecaser matching Foundation's `String.capitalized`
     /// behavior without ObjC/NSString bridging.
     private static func appendTitlecasedWord(_ word: Substring, to out: inout String) {
-        var inLetterWord = false
-        var idx = word.startIndex
-        while idx < word.endIndex {
-            let ch = word[idx]
-            let nextIdx = word.index(after: idx)
-            if ch.isLetter {
-                if !inLetterWord {
-                    // Titlecase the first scalar of the grapheme cluster, lowercase any trailing scalars.
-                    var scalars = ch.unicodeScalars.makeIterator()
-                    if let first = scalars.next() {
-                        out.append(first.properties.titlecaseMapping)
-                        while let rest = scalars.next() {
-                            out.append(rest.properties.lowercaseMapping)
-                        }
-                    }
-                    inLetterWord = true
+        // Only cased letters carry capitalization across scalars. For example,
+        // the 'n' in "中文name" starts a new word even though 文 is a letter.
+        var followsCasedLetter = false
+        for scalar in word.unicodeScalars {
+            let properties = scalar.properties
+            switch properties.generalCategory {
+            case .uppercaseLetter, .titlecaseLetter:
+                if followsCasedLetter {
+                    out.append(properties.lowercaseMapping)
                 } else {
-                    out.append(ch.lowercased())
+                    out.unicodeScalars.append(scalar)
                 }
-            } else if inLetterWord && (ch == "'" || ch == "\u{2019}") && nextIdx < word.endIndex && word[nextIdx].isLetter {
-                // Keep apostrophe inside contractions (e.g. "b's") without capitalizing the following letter.
-                out.append(ch)
-            } else {
-                out.append(ch)
-                inLetterWord = false
+                followsCasedLetter = true
+            case .lowercaseLetter:
+                if followsCasedLetter {
+                    out.unicodeScalars.append(scalar)
+                } else {
+                    out.append(properties.titlecaseMapping)
+                }
+                followsCasedLetter = true
+            case .nonspacingMark, .enclosingMark, .modifierLetter, .modifierSymbol, .format:
+                out.unicodeScalars.append(scalar)
+            default:
+                out.unicodeScalars.append(scalar)
+                // Apostrophes preserve word state, but punctuation such as '.' resets it.
+                if scalar != "'" && scalar != "’" { followsCasedLetter = false }
             }
-            idx = nextIdx
         }
     }
 
@@ -377,26 +377,43 @@ internal enum PopJSONKeyTransform {
         var wordStart = stringKey.startIndex
         var searchStart = stringKey.index(after: wordStart)
 
+        // Foundation scans Unicode letter categories. Character.isUppercase
+        // also includes symbols like Ⓐ and misses titlecase letters like ǅ.
+        let scalars = stringKey.unicodeScalars
         while searchStart < stringKey.endIndex {
-            guard let upperIdx = stringKey[searchStart...].firstIndex(where: { $0.isUppercase }) else {
+            guard let upperIdx = scalars[searchStart...].firstIndex(where: {
+                let category = $0.properties.generalCategory
+                return category == .uppercaseLetter || category == .titlecaseLetter
+            }) else {
                 break
             }
-            words.append(wordStart..<upperIdx)
             let afterUpper = stringKey.index(after: upperIdx)
             guard afterUpper < stringKey.endIndex,
-                  let lowerIdx = stringKey[afterUpper...].firstIndex(where: { $0.isLowercase }) else {
+                  let lowerIdx = scalars[afterUpper...].firstIndex(where: {
+                      $0.properties.generalCategory == .lowercaseLetter
+                  }) else {
+                words.append(wordStart..<upperIdx)
                 wordStart = upperIdx
                 break
             }
+
             if lowerIdx == afterUpper {
+                words.append(wordStart..<upperIdx)
                 wordStart = upperIdx
-                searchStart = stringKey.index(after: lowerIdx)
             } else {
+                // Scalar matches can fall inside grapheme clusters. With Prepend
+                // scalars before both letters, stepping back one Character lands
+                // before upperIdx. Keep that cluster intact instead of splitting it.
                 let beforeLower = stringKey.index(before: lowerIdx)
-                words.append(upperIdx..<beforeLower)
+                if beforeLower < upperIdx {
+                    words.append(wordStart..<beforeLower)
+                } else {
+                    words.append(wordStart..<upperIdx)
+                    words.append(upperIdx..<beforeLower)
+                }
                 wordStart = beforeLower
-                searchStart = stringKey.index(after: lowerIdx)
             }
+            searchStart = stringKey.index(after: lowerIdx)
         }
         words.append(wordStart..<stringKey.endIndex)
 
